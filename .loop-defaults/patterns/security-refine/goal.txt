@@ -1,0 +1,1 @@
+﻿Run secret/vulnerability refinement loop: identify findings, propose or apply safe fixes in a worktree, verify scanners.

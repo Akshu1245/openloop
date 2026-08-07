@@ -1,0 +1,1 @@
+﻿Triage repository health: summarize risks, open issues, and propose a prioritized action list without making destructive changes.

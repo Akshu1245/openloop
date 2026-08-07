@@ -1,0 +1,2 @@
+﻿file:.loop/runs/$RUN/NEXT_PROMPT.md
+Read-only triage report produced

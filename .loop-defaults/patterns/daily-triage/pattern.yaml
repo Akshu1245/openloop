@@ -1,0 +1,4 @@
+﻿name: daily-triage
+risk: low
+autonomy: L1
+verification: [git, tests, anti_cheat]

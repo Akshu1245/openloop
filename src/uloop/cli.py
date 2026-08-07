@@ -1,0 +1,1709 @@
+"""Universal Loop CLI — `loop` entry point."""
+
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+from typing import Any
+
+import typer
+from rich.console import Console
+from rich.table import Table
+
+from uloop import __version__
+from uloop.agents import load_agent_registry
+from uloop.config import load_config, write_default_config
+from uloop.control.engine import LoopEngine
+from uloop.control.reporting import write_report
+from uloop.hosts.registry import detect_all
+from uloop.integrations import integration_catalog
+from uloop.krater.workspace import export_krater_package, import_krater_result
+from uloop.models import AutonomyLevel, FinalStatus, Strategy
+from uloop.orchestration import JobDispatcher, JobStatus, JobStore, LoopBrain
+from uloop.orchestration.models import ProjectBrief
+from uloop.orchestration.scheduler import DependencyScheduler
+from uloop.readiness.score import compute_readiness
+from uloop.skills.loader import load_skills
+from uloop.tools import get_registry
+
+app = typer.Typer(
+    name="loop",
+    help="Universal Loop Engineering CLI — host-native control plane for AI coding agents.",
+    no_args_is_help=True,
+    add_completion=False,
+)
+design_app = typer.Typer(help="Design intelligence commands")
+patterns_app = typer.Typer(help="Pattern library")
+team_app = typer.Typer(help="Inspect editable specialized agent roles")
+jobs_app = typer.Typer(help="Inspect and control durable multi-agent jobs")
+app.add_typer(design_app, name="design")
+app.add_typer(patterns_app, name="patterns")
+app.add_typer(team_app, name="team")
+app.add_typer(jobs_app, name="jobs")
+
+console = Console()
+err_console = Console(stderr=True)
+
+EXIT = {
+    FinalStatus.COMPLETED: 0,
+    FinalStatus.COMPLETED_WITH_WARNINGS: 0,
+    FinalStatus.WAITING_FOR_HOST: 0,  # non-error: prompt package ready, awaiting host
+    FinalStatus.APPROVAL_REQUIRED: 4,
+    FinalStatus.BLOCKED_BY_HOST_CAPABILITY: 5,
+    FinalStatus.BLOCKED_BY_MISSING_DEPENDENCY: 1,
+    FinalStatus.BLOCKED_BY_VERIFICATION: 3,
+    FinalStatus.BUDGET_EXCEEDED: 6,
+    FinalStatus.NO_PROGRESS: 7,
+    FinalStatus.CANCELLED: 8,
+    FinalStatus.FAILED_SAFELY: 1,
+    FinalStatus.RUNNING: 0,
+    FinalStatus.PAUSED: 0,
+}
+
+
+def _root(path: Path | None) -> Path:
+    return (path or Path.cwd()).resolve()
+
+
+def _emit(data: Any, *, as_json: bool, quiet: bool = False) -> None:
+    if as_json:
+        console.print_json(json.dumps(data, default=str))
+    elif not quiet:
+        if isinstance(data, str):
+            console.print(data)
+        else:
+            console.print(data)
+
+
+def _pkg_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+@app.callback()
+def main(
+    ctx: typer.Context,
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+    quiet: bool = typer.Option(False, "--quiet", "-q"),
+    as_json: bool = typer.Option(False, "--json"),
+    non_interactive: bool = typer.Option(False, "--non-interactive"),
+) -> None:
+    ctx.ensure_object(dict)
+    ctx.obj.update(
+        verbose=verbose,
+        quiet=quiet,
+        json=as_json,
+        non_interactive=non_interactive,
+    )
+
+
+@app.command("version")
+def version_cmd() -> None:
+    console.print(__version__)
+
+
+@app.command("init")
+def init_cmd(
+    ctx: typer.Context,
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """Initialize .loop/ in a project."""
+    root = _root(path)
+    loop_dir = root / ".loop"
+    loop_dir.mkdir(parents=True, exist_ok=True)
+    write_default_config(root)
+    cfg = load_config(root)
+    cfg.ensure_dirs()
+    # Runtime state must never be committed. Ensure .gitignore has .loop/
+    # (and the worktree lock file) so accidental `git add -A` cannot stage
+    # SQLite WAL files and then block branch switches / merges.
+    _ensure_loop_gitignore(root)
+    # Copy default skills/patterns
+    pkg = _pkg_root()
+    for name in ("skills-source", "patterns", "design-catalog"):
+        src = pkg / ".loop-defaults" / name
+        dest = root / ".loop" / name
+        if src.exists() and not dest.exists():
+            shutil.copytree(src, dest)
+        else:
+            dest.mkdir(parents=True, exist_ok=True)
+    (root / ".loop" / "STATE.md").write_text("# Universal Loop STATE\n\n- initialized\n", encoding="utf-8")
+    _emit(
+        {"ok": True, "root": str(root), "config": str(root / ".loop" / "config.yaml")},
+        as_json=ctx.obj["json"],
+        quiet=ctx.obj["quiet"],
+    )
+    if not ctx.obj["json"] and not ctx.obj["quiet"]:
+        console.print(f"[green]Initialized[/green] {root / '.loop'}")
+        console.print("Host-native mode default — no model API keys required.")
+
+
+def _ensure_loop_gitignore(root: Path) -> None:
+    """Append required ignore rules for loop runtime state if missing."""
+    gitignore = root / ".gitignore"
+    required = (".loop/", ".loop-write-lock")
+    existing = gitignore.read_text(encoding="utf-8") if gitignore.exists() else ""
+    missing = [line for line in required if line not in existing.splitlines()]
+    if not missing:
+        return
+    prefix = "" if not existing or existing.endswith("\n") else "\n"
+    block = prefix + "# Universal Loop runtime (auto-managed)\n" + "\n".join(missing) + "\n"
+    with gitignore.open("a", encoding="utf-8") as fh:
+        fh.write(block)
+
+
+def _print_codex_doctor(report: Any, *, as_json: bool) -> None:
+    payload = report.to_dict() if hasattr(report, "to_dict") else report
+    if as_json:
+        _emit(payload, as_json=True)
+        return
+    console.print("[bold]Codex host diagnosis[/bold]")
+    console.print(f"  installed: {payload.get('binary_available')}")
+    console.print(f"  version: {payload.get('version')}")
+    console.print(f"  skill health ok: {payload.get('skills_ok')}")
+    console.print(f"  model metadata ok: {payload.get('model_metadata_ok')}")
+    console.print(f"  headless ready: {payload.get('headless_command_available')}")
+    console.print(f"  auth status: {payload.get('authentication_valid')}")
+    console.print(f"  environment valid: {payload.get('environment_valid')}")
+    probes = payload.get("probes") or {}
+    if probes.get("configured_model"):
+        console.print(f"  configured model: {probes.get('configured_model')}")
+    mode = "native-ready" if payload.get("native_execution_ready") else "fallback-only"
+    console.print(f"  mode: {mode}")
+    if payload.get("reason"):
+        console.print(f"  reason: {payload.get('reason')}")
+    if payload.get("recommended_action"):
+        console.print(f"  recommended: {payload.get('recommended_action')}")
+    skills = payload.get("skill_summary") or {}
+    console.print(
+        "  skills: "
+        f"valid={skills.get('valid', 0)} repaired={skills.get('repaired', 0)} "
+        f"invalid={skills.get('invalid', 0)} disabled={skills.get('disabled', 0)}"
+    )
+    changes = payload.get("changes") or []
+    if changes:
+        console.print(f"  changes: {len(changes)} path(s) (backups/patches; secrets omitted)")
+
+
+def _print_gemini_doctor(report: Any, *, as_json: bool) -> None:
+    payload = report.to_dict() if hasattr(report, "to_dict") else report
+    if as_json:
+        _emit(payload, as_json=True)
+        return
+    console.print("[bold]Gemini host diagnosis[/bold]")
+    console.print(f"  installed: {payload.get('binary_available')}")
+    console.print(f"  version: {payload.get('version')}")
+    console.print(f"  executable: {payload.get('binary')}")
+    console.print(f"  headless syntax: {payload.get('headless_syntax') or '(none)'}")
+    console.print(f"  headless command available: {payload.get('headless_command_available')}")
+    console.print(f"  headless probe ok: {payload.get('headless_probe_ok')}")
+    console.print(f"  auth status: {payload.get('authentication_valid')}")
+    console.print(f"  environment valid: {payload.get('environment_valid')}")
+    probes = payload.get("probes") or {}
+    if probes.get("configured_model"):
+        console.print(f"  configured model: {probes.get('configured_model')}")
+    mode = "native-ready" if payload.get("native_execution_ready") else "fallback-only"
+    console.print(f"  mode: {mode}")
+    if payload.get("reason"):
+        console.print(f"  reason: {payload.get('reason')}")
+    if payload.get("recommended_action"):
+        console.print(f"  recommended: {payload.get('recommended_action')}")
+
+
+@app.command("doctor")
+def doctor_cmd(
+    ctx: typer.Context,
+    path: Path | None = typer.Option(None, "--path"),
+    host: str | None = typer.Option(
+        None, "--host", help="Host-specific diagnosis (codex|gemini)"
+    ),
+    repair: bool = typer.Option(
+        False, "--repair", help="Safely repair host env (skills + model cache) with backups"
+    ),
+) -> None:
+    """Loop readiness diagnosis."""
+    root = _root(path)
+    if host:
+        host_l = host.lower()
+        import asyncio
+
+        if host_l == "codex":
+            from uloop.hosts.codex_env import diagnose_codex
+
+            report = asyncio.run(diagnose_codex(repair=repair))
+            _print_codex_doctor(report, as_json=ctx.obj["json"])
+            raise typer.Exit(0 if report.native_execution_ready or report.environment_valid else 1)
+        if host_l == "gemini":
+            from uloop.hosts.gemini_env import diagnose_gemini
+
+            report = asyncio.run(diagnose_gemini(deep=True, live_probe=True))
+            _print_gemini_doctor(report, as_json=ctx.obj["json"])
+            raise typer.Exit(0 if report.native_execution_ready or report.environment_valid else 1)
+        console.print(f"[red]Unsupported --host {host}. Supported: codex, gemini[/red]")
+        raise typer.Exit(2)
+
+    report = compute_readiness(root)
+    payload = {
+        "score": report.score,
+        "safe_autonomy": report.safe_autonomy,
+        "categories": report.categories,
+        "blockers": report.blockers,
+        "warnings": report.warnings,
+        "top_actions": report.top_actions,
+    }
+    if ctx.obj["json"]:
+        _emit(payload, as_json=True)
+    else:
+        console.print(f"[bold]Loop Readiness:[/bold] {report.score}/100")
+        console.print(f"[bold]Safe autonomy:[/bold] {report.safe_autonomy}")
+        table = Table("Category", "Score")
+        for k, v in report.categories.items():
+            table.add_row(k, str(v))
+        console.print(table)
+        if report.blockers:
+            console.print("[red]Blockers:[/red]")
+            for b in report.blockers:
+                console.print(f"  - {b}")
+        if report.warnings and ctx.obj["verbose"]:
+            console.print("[yellow]Warnings:[/yellow]")
+            for w in report.warnings:
+                console.print(f"  - {w}")
+        console.print("[bold]Top actions:[/bold]")
+        for i, a in enumerate(report.top_actions, 1):
+            console.print(f"  {i}. {a}")
+    raise typer.Exit(1 if report.blockers else 0)
+
+
+@app.command("audit")
+def audit_cmd(
+    ctx: typer.Context,
+    path: Path | None = typer.Option(None, "--path"),
+    host: str | None = typer.Option(None, "--host"),
+    repair: bool = typer.Option(False, "--repair"),
+) -> None:
+    """Alias for readiness audit (doctor)."""
+    doctor_cmd(ctx, path, host=host, repair=repair)
+
+
+@app.command("install")
+def install_cmd(
+    ctx: typer.Context,
+    host: str = typer.Option("auto", "--host"),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """Detect/configure a host. Does not install third-party CLIs."""
+    root = _root(path)
+    init_cmd(ctx, path)
+    import asyncio
+
+    results = asyncio.run(detect_all(root))
+    rows = []
+    for det, caps in results:
+        rows.append(
+            {
+                "host": det.host_id,
+                "available": det.available,
+                "binary": det.binary,
+                "version": det.version,
+                "model": det.model,
+                "non_interactive": caps.non_interactive,
+            }
+        )
+    selected = host
+    if host == "auto":
+        for r in rows:
+            if r["available"] and r["host"] not in ("mcp", "acp"):
+                selected = r["host"]
+                if r["host"] != "prompt_file":
+                    break
+    _emit({"selected": selected, "hosts": rows}, as_json=ctx.obj["json"], quiet=ctx.obj["quiet"])
+    if not ctx.obj["json"]:
+        console.print(f"Selected host: [cyan]{selected}[/cyan] (model=inherited)")
+
+
+@app.command("start")
+def start_cmd(
+    ctx: typer.Context,
+    goal: str | None = typer.Option(None, "--goal"),
+    host: str = typer.Option("auto", "--host"),
+    strategy: str = typer.Option("native", "--strategy"),
+    pattern: str | None = typer.Option(None, "--pattern"),
+    count: int = typer.Option(1, "--count", help="Candidate count when strategy=candidates"),
+    autonomy: str = typer.Option("L2", "--autonomy"),
+    path: Path | None = typer.Option(None, "--path"),
+    no_wait: bool = typer.Option(
+        False,
+        "--no-wait",
+        help="Return immediately with waiting_for_host for prompt-file hosts (does not pretend host completed)",
+    ),
+) -> None:
+    """Start a loop run."""
+    root = _root(path)
+    if not (root / ".loop" / "config.yaml").exists():
+        init_cmd(ctx, path)
+    if not goal and pattern:
+        pdir = _pkg_root() / ".loop-defaults" / "patterns" / pattern
+        goal_file = pdir / "goal.txt"
+        goal = goal_file.read_text(encoding="utf-8").strip() if goal_file.exists() else f"Run pattern {pattern}"
+    if not goal:
+        err_console.print("Error: --goal or --pattern required")
+        raise typer.Exit(2)
+    try:
+        strat = Strategy(strategy)
+    except ValueError:
+        raise typer.Exit(2)
+    try:
+        auto = AutonomyLevel(autonomy)
+    except ValueError:
+        raise typer.Exit(2)
+
+    if strat == Strategy.CANDIDATES and count > 1:
+        runs = []
+        for i in range(count):
+            engine = LoopEngine.from_root(root)
+            run = engine.start(
+                f"{goal} (candidate {i+1}/{count})",
+                host=host,
+                strategy=strat,
+                pattern=pattern,
+                autonomy=auto,
+                wait_for_host=not no_wait and not ctx.obj["non_interactive"],
+            )
+            runs.append(run.run_id)
+        _emit({"candidates": runs, "note": "No auto-merge; approve explicitly"}, as_json=ctx.obj["json"])
+        raise typer.Exit(0)
+
+    engine = LoopEngine.from_root(root)
+    wait = not no_wait and not ctx.obj["non_interactive"]
+    # For first-run UX: with --non-interactive, complete control-plane through pause or report
+    run = engine.start(
+        goal,
+        host=host,
+        strategy=strat,
+        pattern=pattern,
+        autonomy=auto,
+        wait_for_host=wait,
+    )
+    payload = {
+        "run_id": run.run_id,
+        "status": run.status.value,
+        "phase": run.phase.value,
+        "host": run.host_id,
+        "model": run.model,
+        "prompt": run.metadata.get("prompt_path"),
+        "report": run.final_report_path,
+    }
+    _emit(payload, as_json=ctx.obj["json"], quiet=ctx.obj["quiet"])
+    if not ctx.obj["json"] and not ctx.obj["quiet"]:
+        console.print(f"Run [cyan]{run.run_id}[/cyan] -> {run.status.value} @ {run.phase.value}")
+        if run.metadata.get("prompt_path"):
+            console.print(f"Prompt: {run.metadata['prompt_path']}")
+    raise typer.Exit(EXIT.get(run.status, 1))
+
+
+@app.command("status")
+def status_cmd(
+    ctx: typer.Context,
+    run_id: str | None = typer.Argument(None),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    engine = LoopEngine.from_root(_root(path))
+    if run_id:
+        run = engine.store.get_run(run_id)
+        if not run:
+            raise typer.Exit(2)
+        _emit(json.loads(run.model_dump_json()), as_json=ctx.obj["json"] or True)
+    else:
+        runs = engine.store.list_runs(20)
+        data = [{"run_id": r.run_id, "status": r.status.value, "phase": r.phase.value, "goal": r.goal[:80]} for r in runs]
+        _emit(data, as_json=ctx.obj["json"] or True)
+
+
+@app.command("inspect")
+def inspect_cmd(
+    ctx: typer.Context,
+    run_id: str = typer.Argument(...),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    status_cmd(ctx, run_id, path)
+
+
+@app.command("verify")
+def verify_cmd(
+    ctx: typer.Context,
+    run_id: str | None = typer.Argument(None),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    from uloop.verify.runners import run_verification
+
+    root = _root(path)
+    cfg = load_config(root)
+    engine = LoopEngine.from_root(root)
+    run = engine.store.get_run(run_id) if run_id else (engine.store.list_runs(1) or [None])[0]
+    acceptance = run.acceptance if run else []
+    evidence = root / ".loop" / "evidence" / (run.run_id if run else "adhoc")
+    result = run_verification(root, evidence, cfg.verify, acceptance=acceptance)
+    _emit(json.loads(result.model_dump_json()), as_json=True)
+    raise typer.Exit(0 if result.ok else 3)
+
+
+@app.command("review")
+def review_cmd(
+    ctx: typer.Context,
+    run_id: str = typer.Argument(...),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    engine = LoopEngine.from_root(_root(path))
+    run = engine.store.get_run(run_id)
+    if not run:
+        raise typer.Exit(2)
+    _emit({"critic": run.metadata.get("critic"), "verification": run.metadata.get("verification")}, as_json=True)
+
+
+@app.command("pause")
+def pause_cmd(run_id: str = typer.Argument(...), path: Path | None = typer.Option(None, "--path")) -> None:
+    engine = LoopEngine.from_root(_root(path))
+    run = engine.pause(run_id)
+    console.print(run.status.value)
+    raise typer.Exit(0)
+
+
+@app.command("resume")
+def resume_cmd(
+    ctx: typer.Context,
+    run_id: str = typer.Argument(...),
+    host_done: bool = typer.Option(False, "--host-done"),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    engine = LoopEngine.from_root(_root(path))
+    run = engine.resume(run_id, host_done=host_done)
+    _emit(
+        {"run_id": run.run_id, "status": run.status.value, "phase": run.phase.value},
+        as_json=ctx.obj["json"],
+    )
+    raise typer.Exit(EXIT.get(run.status, 1))
+
+
+@app.command("approve")
+def approve_cmd(run_id: str = typer.Argument(...), path: Path | None = typer.Option(None, "--path")) -> None:
+    engine = LoopEngine.from_root(_root(path))
+    run = engine.approve(run_id)
+    console.print(run.status.value)
+    raise typer.Exit(EXIT.get(run.status, 0))
+
+
+@app.command("reject")
+def reject_cmd(run_id: str = typer.Argument(...), path: Path | None = typer.Option(None, "--path")) -> None:
+    engine = LoopEngine.from_root(_root(path))
+    run = engine.reject(run_id)
+    console.print(run.status.value)
+    raise typer.Exit(8)
+
+
+@app.command("cancel")
+def cancel_cmd(run_id: str = typer.Argument(...), path: Path | None = typer.Option(None, "--path")) -> None:
+    engine = LoopEngine.from_root(_root(path))
+    run = engine.cancel(run_id)
+    console.print(run.status.value)
+    raise typer.Exit(8)
+
+
+@app.command("report")
+def report_cmd(
+    ctx: typer.Context,
+    run_id: str | None = typer.Argument(None),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    root = _root(path)
+    engine = LoopEngine.from_root(root)
+    run = engine.store.get_run(run_id) if run_id else (engine.store.list_runs(1) or [None])[0]
+    if not run:
+        raise typer.Exit(2)
+    p = write_report(root, run)
+    engine.store.save_run(run)
+    if ctx.obj["json"]:
+        _emit({"report": str(p)}, as_json=True)
+    else:
+        console.print(p.read_text(encoding="utf-8"))
+
+
+@app.command("cost")
+def cost_cmd(
+    ctx: typer.Context,
+    run_id: str | None = typer.Argument(None),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    engine = LoopEngine.from_root(_root(path))
+    run = engine.store.get_run(run_id) if run_id else (engine.store.list_runs(1) or [None])[0]
+    if not run:
+        raise typer.Exit(2)
+    host_res = run.metadata.get("last_host_result") or {}
+    _emit(
+        {
+            "run_id": run.run_id,
+            "cost_usd": host_res.get("cost_usd"),
+            "cost_source": host_res.get("cost_source", "unavailable"),
+            "tokens_in": host_res.get("tokens_in"),
+            "tokens_out": host_res.get("tokens_out"),
+            "iterations": run.iteration,
+            "note": "Never invent exact costs; unavailable means host did not report.",
+        },
+        as_json=True,
+    )
+
+
+agents_app = typer.Typer(help="Detect and inspect coding-agent hosts", invoke_without_command=True)
+app.add_typer(agents_app, name="agents")
+
+
+@agents_app.callback(invoke_without_command=True)
+def agents_cmd(
+    ctx: typer.Context,
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    if ctx.invoked_subcommand is not None:
+        return
+    import asyncio
+
+    root = _root(path)
+    results = asyncio.run(detect_all(root))
+    rows = []
+    for det, caps in results:
+        rows.append(
+            {
+                "host": det.host_id,
+                "available": det.available,
+                "binary": det.binary,
+                "version": det.version,
+                "model": det.model,
+                "notes": det.notes,
+                "ambiguity": det.ambiguity,
+                "capabilities": caps.model_dump(),
+            }
+        )
+    _emit(rows, as_json=ctx.obj["json"] or True)
+
+
+@agents_app.command("inspect")
+def agents_inspect_cmd(
+    ctx: typer.Context,
+    host: str = typer.Argument(..., help="Host id (e.g. codex)"),
+    path: Path | None = typer.Option(None, "--path"),
+    repair: bool = typer.Option(False, "--repair"),
+) -> None:
+    """Deep inspection for a single host."""
+    import asyncio
+
+    root = _root(path)
+    host_l = host.lower()
+    if host_l == "codex":
+        from uloop.hosts.codex_env import diagnose_codex
+
+        report = asyncio.run(diagnose_codex(repair=repair))
+        _print_codex_doctor(report, as_json=ctx.obj["json"] or True)
+        raise typer.Exit(0 if report.binary_available else 1)
+    if host_l == "gemini":
+        from uloop.hosts.gemini_env import diagnose_gemini
+
+        report = asyncio.run(diagnose_gemini(deep=True, live_probe=True))
+        _print_gemini_doctor(report, as_json=ctx.obj["json"] or True)
+        raise typer.Exit(0 if report.binary_available else 1)
+
+    results = asyncio.run(detect_all(root))
+    for det, caps in results:
+        if det.host_id == host_l:
+            _emit(
+                {
+                    "host": det.host_id,
+                    "available": det.available,
+                    "binary": det.binary,
+                    "version": det.version,
+                    "model": det.model,
+                    "notes": det.notes,
+                    "ambiguity": det.ambiguity,
+                    "capabilities": caps.model_dump(),
+                },
+                as_json=True,
+            )
+            raise typer.Exit(0 if det.available else 1)
+    console.print(f"[red]Unknown host: {host}[/red]")
+    raise typer.Exit(2)
+
+
+@app.command("skills")
+def skills_cmd(ctx: typer.Context, path: Path | None = typer.Option(None, "--path")) -> None:
+    root = _root(path)
+    skills = load_skills(root / ".loop" / "skills-source")
+    if not skills:
+        skills = load_skills(_pkg_root() / ".loop-defaults" / "skills-source")
+    _emit([{"name": s.name, "path": str(s.path), "tools": s.tools} for s in skills], as_json=True)
+
+
+@app.command("tools")
+def tools_cmd(ctx: typer.Context) -> None:
+    reg = get_registry()
+    _emit([t.model_dump() for t in reg.list()], as_json=True)
+
+
+@app.command("history")
+def history_cmd(ctx: typer.Context, path: Path | None = typer.Option(None, "--path")) -> None:
+    engine = LoopEngine.from_root(_root(path))
+    runs = engine.store.list_runs(50)
+    _emit(
+        [{"run_id": r.run_id, "status": r.status.value, "goal": r.goal[:100]} for r in runs],
+        as_json=True,
+    )
+
+
+@app.command("clean")
+def clean_cmd(
+    ctx: typer.Context,
+    path: Path | None = typer.Option(None, "--path"),
+    yes: bool = typer.Option(False, "--yes"),
+    force: bool = typer.Option(
+        False, "--force",
+        help="Also remove worktrees with uncommitted changes. DESTROYS unmerged work. Use with extreme care.",
+    ),
+) -> None:
+    """Safely remove stale worktrees and evidence caches.
+
+    Never deletes a worktree belonging to a still-active run (running,
+    paused, waiting for host/approval), and never deletes a worktree with
+    uncommitted changes unless --force is explicitly passed. Anything not
+    safely removable is reported, not silently destroyed.
+    """
+    from uloop.control.worktree import safe_clean_worktrees
+
+    root = _root(path)
+    if not yes and not ctx.obj["non_interactive"]:
+        console.print("Pass --yes to remove stale worktrees/evidence caches")
+        raise typer.Exit(2)
+
+    worktrees_dir = root / ".loop" / "worktrees"
+    engine = LoopEngine.from_root(root)
+    active_statuses = {
+        FinalStatus.RUNNING, FinalStatus.PAUSED,
+        FinalStatus.APPROVAL_REQUIRED, FinalStatus.WAITING_FOR_HOST,
+    }
+    active_run_ids = {
+        run.run_id for run in engine.store.list_runs(1000) if run.status in active_statuses
+    }
+
+    removed, kept = safe_clean_worktrees(root, worktrees_dir, active_run_ids=active_run_ids)
+
+    if force and kept:
+        for status in list(kept):
+            if status.associated_run_status == "active":
+                continue  # never force-remove a live run's worktree
+            if status.is_registered_git_worktree:
+                from uloop.control.worktree import remove_worktree
+
+                remove_worktree(root, status.path)
+            elif status.path.exists():
+                shutil.rmtree(status.path, ignore_errors=True)
+            removed.append(status)
+        kept = [s for s in kept if s.associated_run_status == "active"]
+
+    evidence_dir = root / ".loop" / "evidence"
+    if evidence_dir.exists():
+        shutil.rmtree(evidence_dir, ignore_errors=True)
+
+    if removed:
+        console.print(f"Removed {len(removed)} stale worktree(s): {', '.join(s.run_id for s in removed)}")
+    if kept:
+        console.print(f"\n[yellow]Kept {len(kept)} worktree(s) that were NOT safe to remove:[/yellow]")
+        for status in kept:
+            console.print(f"  - {status.run_id}: {status.reason}")
+            if status.dirty_summary:
+                console.print(f"      [dim]{status.dirty_summary.splitlines()[0]}[/dim]")
+        console.print(
+            "\n[dim]These have uncommitted changes or belong to an active run. "
+            "Review them manually, or pass --force to delete non-active ones anyway "
+            "(this destroys unmerged work).[/dim]"
+        )
+    console.print("Cleaned evidence cache" + (" and stale worktrees" if removed else ""))
+
+
+@app.command("export")
+def export_cmd(
+    ctx: typer.Context,
+    run_id_arg: str | None = typer.Argument(None, metavar="RUN_ID"),
+    output: Path | None = typer.Option(None, "--output", help="Write a safe, portable run package ZIP here."),
+    host: str | None = typer.Option(None, "--host", help="Legacy: --host krater for the Krater handoff package."),
+    run_id: str | None = typer.Option(None, "--run-id"),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    root = _root(path)
+    engine = LoopEngine.from_root(root)
+    if output is not None:
+        from uloop.portability.run_package import export_run
+
+        rid = run_id_arg or run_id
+        run = engine.store.get_run(rid) if rid else (engine.store.list_runs(1) or [None])[0]
+        if not run:
+            err_console.print("No run found to export")
+            raise typer.Exit(2)
+        report = export_run(root, run, output)
+        _emit(
+            {
+                "package": str(report.output_path),
+                "run_id": run.run_id,
+                "file_count": report.file_count,
+                "total_size": report.total_size,
+                "secret_scan_matches": report.secret_scan_matches,
+                "excluded_by_filename": report.excluded_by_filename,
+            },
+            as_json=True,
+        )
+        return
+    if host != "krater":
+        err_console.print("Pass --output run.zip for a portable run export, or --host krater for the legacy handoff package")
+        raise typer.Exit(2)
+    run = engine.store.get_run(run_id) if run_id else (engine.store.list_runs(1) or [None])[0]
+    if not run:
+        raise typer.Exit(2)
+    pkg = export_krater_package(root, run)
+    _emit({"package": str(pkg)}, as_json=ctx.obj["json"] or True)
+
+
+@app.command("import")
+def import_cmd(
+    ctx: typer.Context,
+    archive: Path | None = typer.Argument(None, metavar="ARCHIVE"),
+    on_conflict: str = typer.Option("reject", "--on-conflict", help="reject | rename | replace"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Validate only; make no changes."),
+    approve_replace: bool = typer.Option(False, "--approve-replace"),
+    host: str | None = typer.Option(None, "--host", help="Legacy: --host krater for the Krater result import."),
+    result: Path | None = typer.Option(None, "--result"),
+    run_id: str | None = typer.Option(None, "--run-id"),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    root = _root(path)
+    if archive is not None and host is None:
+        from uloop.portability.run_package import import_run
+
+        if on_conflict not in ("reject", "rename", "replace"):
+            err_console.print("--on-conflict must be one of: reject, rename, replace")
+            raise typer.Exit(2)
+        res = import_run(
+            root,
+            archive,
+            on_conflict=on_conflict,  # type: ignore[arg-type]
+            dry_run=dry_run,
+            approve_replace=approve_replace,
+        )
+        _emit(
+            {
+                "ok": res.ok,
+                "dry_run": res.dry_run,
+                "imported": res.imported,
+                "run_id": res.run_id,
+                "final_run_id": res.final_run_id,
+                "conflict_policy": res.conflict_policy,
+                "rejected_reason": res.rejected_reason,
+                "package_type": res.inspect.package_type,
+                "schema_version": res.inspect.schema_version,
+                "file_count": res.inspect.file_count,
+                "total_size": res.inspect.total_size,
+                "integrity_ok": res.inspect.integrity_ok,
+                "secret_scan_matches": res.inspect.secret_scan_matches,
+                "conflict_status": res.inspect.conflict_status,
+                "planned_destination": res.inspect.planned_destination,
+                "requires_approval": res.inspect.requires_approval,
+            },
+            as_json=True,
+        )
+        if not res.ok:
+            raise typer.Exit(2)
+        return
+    if host != "krater":
+        err_console.print("Pass a run package ZIP, or --host krater --result <path> for the legacy import")
+        raise typer.Exit(2)
+    engine = LoopEngine.from_root(root)
+    run = engine.store.get_run(run_id) if run_id else (engine.store.list_runs(1) or [None])[0]
+    if not run:
+        raise typer.Exit(2)
+    data = import_krater_result(root, run.run_id, result)
+    _emit({"imported": True, "data_keys": list(data.keys()) if isinstance(data, dict) else []}, as_json=True)
+
+
+@app.command("import-inspect")
+def import_inspect_cmd(
+    archive: Path = typer.Argument(..., metavar="ARCHIVE"),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """Inspect a run package ZIP without importing it.
+
+    Note: the review spec asked for `loop import inspect <zip>` as a nested
+    subcommand. Typer/Click's argument parser does not reliably distinguish
+    a group callback's positional argument from subcommand dispatch when
+    both are present (confirmed by hitting real parse errors while wiring
+    this up), so this is a flat command instead:
+    `loop import-inspect <zip>`. `loop import <zip> --dry-run` covers the
+    same "validate without importing" need via the primary command.
+    """
+    from uloop.portability.run_package import inspect_package
+
+    root = _root(path)
+    result = inspect_package(archive, root=root)
+    _emit(
+        {
+            "ok": result.ok,
+            "package_type": result.package_type,
+            "schema_version": result.schema_version,
+            "run_id": result.run_id,
+            "file_count": result.file_count,
+            "total_size": result.total_size,
+            "integrity_ok": result.integrity_ok,
+            "secret_scan_matches": result.secret_scan_matches,
+            "conflict_status": result.conflict_status,
+            "planned_destination": result.planned_destination,
+            "requires_approval": result.requires_approval,
+            "rejected_reason": result.rejected_reason,
+        },
+        as_json=True,
+    )
+    if not result.ok:
+        raise typer.Exit(2)
+
+
+# ---- design subcommands ----
+
+
+@design_app.command("sync")
+def design_sync(
+    ctx: typer.Context,
+    path: Path | None = typer.Option(None, "--path"),
+    network: bool = typer.Option(False, "--network"),
+) -> None:
+    from uloop.design.catalog import sync_catalog
+
+    root = _root(path)
+    cfg = load_config(root)
+    result = sync_catalog(root, allow_network=network and cfg.trusted_sources.allow_network or network)
+    _emit(result, as_json=True)
+
+
+@design_app.command("classify")
+def design_classify(goal: str = typer.Option(..., "--goal"), path: Path | None = typer.Option(None, "--path")) -> None:
+    from uloop.design.classifier import classify_product
+
+    _emit(classify_product(goal), as_json=True)
+
+
+@design_app.command("select")
+def design_select(goal: str = typer.Option(..., "--goal"), path: Path | None = typer.Option(None, "--path")) -> None:
+    from uloop.design.classifier import classify_product
+    from uloop.design.scorer import score_references
+
+    root = _root(path)
+    profile = classify_product(goal)
+    scores = [s.model_dump() for s in score_references(root, profile)]
+    _emit({"profile": profile, "selected": scores}, as_json=True)
+
+
+@design_app.command("compile")
+def design_compile(goal: str = typer.Option(..., "--goal"), path: Path | None = typer.Option(None, "--path")) -> None:
+    from uloop.design.compiler import compile_design_system
+
+    _emit(compile_design_system(_root(path), goal), as_json=True)
+
+
+@design_app.command("audit")
+def design_audit_cmd(path: Path | None = typer.Option(None, "--path")) -> None:
+    from uloop.design.audit import audit_design
+
+    _emit(audit_design(_root(path)), as_json=True)
+
+
+@design_app.command("inspect")
+def design_inspect(path: Path | None = typer.Option(None, "--path")) -> None:
+    root = _root(path)
+    di = root / ".design-intelligence"
+    files = [p.name for p in di.glob("*")] if di.exists() else []
+    _emit({"dir": str(di), "files": files, "design_md": (root / "DESIGN.md").exists()}, as_json=True)
+
+
+@patterns_app.command("list")
+def patterns_list() -> None:
+    root = _pkg_root() / ".loop-defaults" / "patterns"
+    names = [p.name for p in root.iterdir() if p.is_dir()] if root.exists() else []
+    _emit(names, as_json=True)
+
+
+@patterns_app.command("inspect")
+def patterns_inspect(name: str = typer.Argument(...)) -> None:
+    root = _pkg_root() / ".loop-defaults" / "patterns" / name
+    if not root.exists():
+        raise typer.Exit(2)
+    data = {f.name: f.read_text(encoding="utf-8")[:2000] for f in root.iterdir() if f.is_file()}
+    _emit(data, as_json=True)
+
+
+if __name__ == "__main__":
+    app()
+
+
+@team_app.command("list")
+def team_list_cmd(
+    ctx: typer.Context,
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """List specialized, project-editable agent roles."""
+    registry = load_agent_registry(_root(path))
+    payload = [
+        {
+            "name": agent.name,
+            "purpose": agent.purpose,
+            "maximum_iterations": agent.maximum_iterations,
+            "source": str(agent.source_path) if agent.source_path else None,
+        }
+        for agent in registry.list()
+    ]
+    if ctx.obj["json"]:
+        _emit(payload, as_json=True)
+        return
+    table = Table("Agent", "Purpose", "Max iterations")
+    for agent in payload:
+        table.add_row(agent["name"], agent["purpose"], str(agent["maximum_iterations"]))
+    console.print(table)
+
+
+@team_app.command("inspect")
+def team_inspect_cmd(
+    ctx: typer.Context,
+    name: str = typer.Argument(...),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """Show one agent's prompt, permissions, evidence, and handoffs."""
+    agent = load_agent_registry(_root(path)).get(name)
+    _emit(agent.model_dump(mode="json"), as_json=ctx.obj["json"], quiet=ctx.obj["quiet"])
+
+
+def _job_store(root: Path) -> JobStore:
+    cfg = load_config(root)
+    return JobStore(root / cfg.orchestration.jobs_db)
+
+
+@app.command("orchestrate")
+def orchestrate_cmd(
+    ctx: typer.Context,
+    goal: str = typer.Option(..., "--goal"),
+    business_name: str | None = typer.Option(None, "--business-name"),
+    industry: str | None = typer.Option(None, "--industry"),
+    services: str = typer.Option("", "--services", help="Comma-separated services"),
+    location: str | None = typer.Option(None, "--location"),
+    reference: list[str] | None = typer.Option(None, "--reference"),
+    visual_direction: str | None = typer.Option(None, "--visual-direction"),
+    target_audience: str | None = typer.Option(None, "--target-audience"),
+    pages: str = typer.Option("", "--pages", help="Comma-separated pages"),
+    features: str = typer.Option("", "--features", help="Comma-separated features"),
+    host: str = typer.Option("auto", "--host"),
+    execute: bool = typer.Option(False, "--execute", help="Immediately execute ready jobs after planning."),
+    max_jobs: int | None = typer.Option(None, "--max-jobs", min=1),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """Ask discovery questions or create a durable multi-agent task graph."""
+    root = _root(path)
+    if not (root / ".loop" / "config.yaml").exists():
+        init_cmd(ctx, path)
+    brief = ProjectBrief(
+        goal=goal,
+        business_name=business_name,
+        industry=industry,
+        services=[item.strip() for item in services.split(",") if item.strip()],
+        location=location,
+        reference_urls=list(reference or []),
+        visual_direction=visual_direction,
+        target_audience=target_audience,
+        required_pages=[item.strip() for item in pages.split(",") if item.strip()],
+        features=[item.strip() for item in features.split(",") if item.strip()],
+        host_preference=host,
+    )
+    graph = LoopBrain(load_agent_registry(root)).build_graph(brief)
+    _job_store(root).save_graph(graph)
+    payload = graph.model_dump(mode="json")
+    if ctx.obj["json"]:
+        _emit(payload, as_json=True)
+        return
+    console.print(f"[bold]Graph:[/bold] {graph.graph_id}  [bold]status:[/bold] {graph.status}")
+    if graph.questions:
+        console.print("[yellow]Answer these questions before jobs are dispatched:[/yellow]")
+        for index, question in enumerate(graph.questions, 1):
+            console.print(f"  {index}. {question.question}")
+        console.print("Rerun `loop orchestrate` with the missing fields supplied.")
+        return
+    table = Table("Job", "Agent", "Task", "Dependencies")
+    for job in graph.jobs:
+        table.add_row(job.job_id, job.assigned_agent, job.title, ", ".join(job.dependencies) or "-")
+    console.print(table)
+
+    if execute:
+        console.print("\n[bold]Executing ready jobs[/bold] (sequential)")
+        results = JobDispatcher(root, _job_store(root)).run_graph(
+            graph.graph_id, host=None if host == "auto" else host, max_jobs=max_jobs
+        )
+        if not results:
+            console.print("No dependency-ready jobs to execute.")
+            return
+        run_table = Table("Job", "Status", "Run", "Reason")
+        for result in results:
+            run_table.add_row(
+                result.job_id, result.status.value, result.run_id or "-", result.reason or "-"
+            )
+        console.print(run_table)
+
+
+@app.command("graph")
+def graph_cmd(
+    ctx: typer.Context,
+    graph_id: str = typer.Argument(...),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """Inspect a persisted task graph."""
+    graph = _job_store(_root(path)).get_graph(graph_id)
+    if not graph:
+        raise typer.BadParameter(f"unknown graph: {graph_id}")
+    _emit(graph.model_dump(mode="json"), as_json=ctx.obj["json"], quiet=ctx.obj["quiet"])
+
+
+@jobs_app.command("list")
+def jobs_list_cmd(
+    ctx: typer.Context,
+    graph_id: str | None = typer.Option(None, "--graph"),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """List durable jobs, optionally for one graph."""
+    jobs = _job_store(_root(path)).list_jobs(graph_id)
+    payload = [job.model_dump(mode="json") for job in jobs]
+    if ctx.obj["json"]:
+        _emit(payload, as_json=True)
+        return
+    table = Table("Job", "Graph", "Status", "Agent", "Title")
+    for job in jobs:
+        table.add_row(job.job_id, job.graph_id, job.status.value, job.assigned_agent, job.title)
+    console.print(table)
+
+
+@jobs_app.command("inspect")
+def jobs_inspect_cmd(
+    ctx: typer.Context,
+    job_id: str = typer.Argument(...),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    job = _job_store(_root(path)).get_job(job_id)
+    if not job:
+        raise typer.BadParameter(f"unknown job: {job_id}")
+    _emit(job.model_dump(mode="json"), as_json=ctx.obj["json"], quiet=ctx.obj["quiet"])
+
+
+@jobs_app.command("cancel")
+def jobs_cancel_cmd(
+    ctx: typer.Context,
+    job_id: str = typer.Argument(...),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    job = _job_store(_root(path)).set_job_status(job_id, JobStatus.CANCELLED)
+    _emit(job.model_dump(mode="json"), as_json=ctx.obj["json"], quiet=ctx.obj["quiet"])
+
+
+@jobs_app.command("retry")
+def jobs_retry_cmd(
+    ctx: typer.Context,
+    job_id: str = typer.Argument(...),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    store = _job_store(_root(path))
+    current = store.get_job(job_id)
+    if not current:
+        raise typer.BadParameter(f"unknown job: {job_id}")
+    if current.status not in {JobStatus.FAILED, JobStatus.CANCELLED, JobStatus.BLOCKED}:
+        raise typer.BadParameter("only failed, cancelled, or blocked jobs can be retried")
+    job = store.set_job_status(job_id, JobStatus.PLANNED, failure_reason=None)
+    _emit(job.model_dump(mode="json"), as_json=ctx.obj["json"], quiet=ctx.obj["quiet"])
+
+
+@jobs_app.command("ready")
+def jobs_ready_cmd(
+    ctx: typer.Context,
+    graph_id: str = typer.Argument(...),
+    limit: int = typer.Option(3, "--limit", min=1, max=20),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """Preview dependency-ready, non-overlapping jobs without executing them."""
+    store = _job_store(_root(path))
+    graph = store.get_graph(graph_id)
+    if not graph:
+        raise typer.BadParameter(f"unknown graph: {graph_id}")
+    ready = DependencyScheduler().ready_jobs(graph, limit=limit)
+    store.save_graph(graph)
+    _emit([job.model_dump(mode="json") for job in ready], as_json=ctx.obj["json"], quiet=ctx.obj["quiet"])
+
+
+@jobs_app.command("run")
+def jobs_run_cmd(
+    ctx: typer.Context,
+    graph_id: str = typer.Argument(...),
+    host: str | None = typer.Option(None, "--host"),
+    max_jobs: int | None = typer.Option(None, "--max-jobs", min=1),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """Execute dependency-ready jobs sequentially through the loop engine.
+
+    Sequential by design: parallel execution requires worktree-per-job and
+    merge-conflict handling, which are not implemented yet.
+    """
+    root = _root(path)
+    store = _job_store(root)
+    if store.get_graph(graph_id) is None:
+        raise typer.BadParameter(f"unknown graph: {graph_id}")
+    dispatcher = JobDispatcher(root, store)
+    results = dispatcher.run_graph(graph_id, host=host, max_jobs=max_jobs)
+    payload = [result.to_dict() for result in results]
+    if ctx.obj["json"]:
+        _emit(payload, as_json=True)
+        return
+    if not results:
+        console.print("No dependency-ready jobs to execute.")
+        return
+    table = Table("Job", "Status", "Run", "Reason")
+    for result in results:
+        table.add_row(result.job_id, result.status.value, result.run_id or "-", result.reason or "-")
+    console.print(table)
+
+
+@jobs_app.command("sync")
+def jobs_sync_cmd(
+    ctx: typer.Context,
+    graph_id: str = typer.Argument(...),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """Re-check jobs waiting on an external host and update them from the
+    underlying run's real outcome, unblocking dependents."""
+    root = _root(path)
+    store = _job_store(root)
+    if store.get_graph(graph_id) is None:
+        raise typer.BadParameter(f"unknown graph: {graph_id}")
+    results = JobDispatcher(root, store).reconcile_graph(graph_id)
+    payload = [result.to_dict() for result in results]
+    if ctx.obj["json"]:
+        _emit(payload, as_json=True)
+        return
+    if not results:
+        console.print("No jobs were waiting on a host.")
+        return
+    table = Table("Job", "Status", "Run", "Reason")
+    for result in results:
+        table.add_row(result.job_id, result.status.value, result.run_id or "-", result.reason or "-")
+    console.print(table)
+
+
+@jobs_app.command("run-parallel")
+def jobs_run_parallel_cmd(
+    ctx: typer.Context,
+    graph_id: str = typer.Argument(...),
+    host: str | None = typer.Option(None, "--host"),
+    max_parallel: int = typer.Option(3, "--max-parallel", min=1, help="Max concurrent jobs"),
+    max_rounds: int | None = typer.Option(None, "--max-rounds", min=1),
+    base_branch: str | None = typer.Option(None, "--base-branch", help="Defaults to the repo's current branch"),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """Execute dependency-ready, non-conflicting jobs concurrently, with
+    merge-back into the base branch after each completion.
+
+    Each job runs in its own git worktree (inherited from LoopEngine).
+    A job only reaches 'completed' after a successful merge; a real merge
+    conflict downgrades it to 'failed' with merge_status=conflict so
+    dependents never build on unintegrated work.
+
+    Known limitation: cancelling mid-run (see `loop jobs cancel`) does not
+    interrupt a job already executing in a worker thread.
+    """
+    root = _root(path)
+    store = _job_store(root)
+    if store.get_graph(graph_id) is None:
+        raise typer.BadParameter(f"unknown graph: {graph_id}")
+    results = JobDispatcher(root, store).run_graph_parallel(
+        graph_id, host=host, max_parallel=max_parallel, max_rounds=max_rounds, base_branch=base_branch
+    )
+    payload = [result.to_dict() for result in results]
+    if ctx.obj["json"]:
+        _emit(payload, as_json=True)
+        return
+    if not results:
+        console.print("No dependency-ready jobs to execute.")
+        return
+    table = Table("Job", "Status", "Run", "Merge/Reason")
+    for result in results:
+        table.add_row(result.job_id, result.status.value, result.run_id or "-", result.reason or "-")
+    console.print(table)
+    failed_merges = [r for r in results if r.status.value == "failed" and "conflict" in (r.reason or "").lower()]
+    if failed_merges:
+        console.print(
+            f"\n[red]{len(failed_merges)} job(s) failed to merge due to conflicts.[/red] "
+            "Their work exists on their own branch but was not integrated; resolve manually."
+        )
+
+
+@jobs_app.command("cancel-graph")
+def jobs_cancel_graph_cmd(
+    ctx: typer.Context,
+    graph_id: str = typer.Argument(...),
+    reason: str = typer.Option("cancelled by user", "--reason"),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """Cancel every job in the graph not yet running.
+
+    Jobs already executing are left to finish -- there is no hard
+    interrupt of an in-flight host subprocess.
+    """
+    root = _root(path)
+    store = _job_store(root)
+    if store.get_graph(graph_id) is None:
+        raise typer.BadParameter(f"unknown graph: {graph_id}")
+    cancelled = JobDispatcher(root, store).cancel_graph(graph_id, reason=reason)
+    if ctx.obj["json"]:
+        _emit({"cancelled": cancelled}, as_json=True)
+        return
+    if not cancelled:
+        console.print("No cancellable jobs (nothing planned/ready/waiting).")
+        return
+    console.print(f"Cancelled {len(cancelled)} job(s): {', '.join(cancelled)}")
+    running = [j for j in store.list_jobs(graph_id) if j.status.value == "running"]
+    if running:
+        console.print(
+            f"[yellow]{len(running)} job(s) still running were left to finish "
+            "(no hard interrupt implemented).[/yellow]"
+        )
+def research_cmd(
+    ctx: typer.Context,
+    topic: str = typer.Argument(..., metavar="TOPIC"),
+    question: list[str] | None = typer.Option(None, "--question", help="Repeatable specific question"),
+    subject_domain: str | None = typer.Option(None, "--subject-domain", help="Client's own domain (ranked primary)"),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """Run a source-grounded research pass and save a cited report."""
+    from uloop.research import (
+        ProviderUnavailableError,
+        ResearchEngine,
+        ResearchOptions,
+        build_provider,
+    )
+
+    root = _root(path)
+    cfg = load_config(root)
+    local_dir = root / cfg.research.local_documents
+    provider = build_provider(
+        searxng_url=cfg.research.searxng_url,
+        local_documents=local_dir if local_dir.is_dir() else None,
+    )
+    engine = ResearchEngine(provider)
+    options = ResearchOptions(
+        max_queries=cfg.research.max_queries,
+        results_per_query=cfg.research.results_per_query,
+        max_sources=cfg.research.max_sources,
+        subject_domain=subject_domain,
+    )
+    try:
+        report = engine.gather(topic, list(question or []), options=options)
+    except ProviderUnavailableError as exc:
+        err_console.print(f"[red]No research provider available:[/red] {exc}")
+        err_console.print(
+            "Configure `research.searxng_url` in .loop/config.yaml, or place documents in "
+            f"{cfg.research.local_documents}/"
+        )
+        raise typer.Exit(2) from exc
+
+    reports_dir = root / cfg.research.reports_dir
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    (reports_dir / f"{report.report_id}.json").write_text(
+        report.model_dump_json(indent=2), encoding="utf-8"
+    )
+
+    if ctx.obj["json"]:
+        _emit(report.model_dump(mode="json"), as_json=True)
+        return
+    console.print(f"[bold]Report:[/bold] {report.report_id}  [bold]provider:[/bold] {report.provider_used}")
+    console.print(f"Sources found: {len(report.sources)}")
+    table = Table("Type", "Score", "Title", "URL")
+    for source in report.sources[:20]:
+        table.add_row(
+            source.source_type.value,
+            f"{source.authority_score:.2f}",
+            (source.title or "-")[:40],
+            source.normalized_url[:60],
+        )
+    console.print(table)
+    if report.unanswered:
+        console.print("\n[yellow]Unanswered questions:[/yellow]")
+        for item in report.unanswered:
+            console.print(f"  - {item}")
+    console.print(
+        "\n[dim]Sources are evidence, not verified facts. Claims must be assessed "
+        "before any agent publishes them.[/dim]"
+    )
+
+
+@app.command("sources")
+def sources_cmd(
+    ctx: typer.Context,
+    report_id: str = typer.Argument(..., metavar="REPORT_ID"),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """Show the full source list and claim confidence for a research report."""
+    from uloop.research import ResearchReport
+
+    root = _root(path)
+    cfg = load_config(root)
+    report_path = root / cfg.research.reports_dir / f"{report_id}.json"
+    if not report_path.is_file():
+        raise typer.BadParameter(f"unknown research report: {report_id}")
+    report = ResearchReport.model_validate_json(report_path.read_text(encoding="utf-8"))
+
+    if ctx.obj["json"]:
+        _emit(report.model_dump(mode="json"), as_json=True)
+        return
+    console.print(f"[bold]{report.topic}[/bold]  ({report.report_id})")
+    table = Table("ID", "Type", "Score", "Published", "URL")
+    for source in report.sources:
+        table.add_row(
+            source.source_id,
+            source.source_type.value,
+            f"{source.authority_score:.2f}",
+            source.published_at or "-",
+            source.normalized_url[:60],
+        )
+    console.print(table)
+    if report.claims:
+        console.print("\n[bold]Claims[/bold]")
+        claims = Table("Confidence", "Statement", "Sources")
+        for claim in report.claims:
+            claims.add_row(claim.confidence.value, claim.statement[:60], str(len(claim.source_ids)))
+        console.print(claims)
+    if report.conflicts:
+        console.print("\n[yellow]Conflicting claims recorded:[/yellow]")
+        for conflict in report.conflicts:
+            console.print(f"  - {conflict.question}: {' | '.join(conflict.positions)}")
+
+
+seo_app = typer.Typer(help="Technical and on-page SEO auditing")
+app.add_typer(seo_app, name="seo")
+
+
+@seo_app.command("audit")
+def seo_audit_cmd(
+    ctx: typer.Context,
+    site: Path = typer.Argument(..., metavar="BUILD_DIR", help="Directory of built HTML"),
+    local_business: bool = typer.Option(False, "--local-business", help="Expect LocalBusiness structured data"),
+    fail_on_blocking: bool = typer.Option(False, "--fail-on-blocking", help="Exit non-zero if critical/high findings exist"),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """Audit built HTML for technical and on-page SEO defects.
+
+    Audits what is verifiable from files on disk. Checks that genuinely
+    need a live URL (Core Web Vitals, index status, redirect chains) are
+    reported as SKIPPED with a reason -- never estimated.
+    """
+    from uloop.seo import SeoOptions, audit_site
+
+    root = _root(path)
+    report = audit_site(site, options=SeoOptions(expect_local_business=local_business))
+
+    reports_dir = root / ".loop" / "seo"
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    (reports_dir / f"{report.report_id}.json").write_text(
+        report.model_dump_json(indent=2), encoding="utf-8"
+    )
+
+    if ctx.obj["json"]:
+        _emit(report.model_dump(mode="json"), as_json=True)
+    else:
+        counts = report.counts_by_severity()
+        console.print(f"[bold]SEO report:[/bold] {report.report_id}")
+        console.print(f"Pages audited: {len(report.pages)}")
+        console.print(
+            "Findings: "
+            f"[red]{counts['critical']} critical[/red], "
+            f"[yellow]{counts['high']} high[/yellow], "
+            f"{counts['medium']} medium, {counts['low']} low"
+        )
+        findings = report.all_findings()
+        if findings:
+            table = Table("Severity", "Check", "Location", "Issue", "Fix")
+            for finding in findings[:40]:
+                table.add_row(
+                    finding.severity.value,
+                    finding.check,
+                    finding.location[:24],
+                    finding.message[:52],
+                    finding.remediation[:52],
+                )
+            console.print(table)
+        skipped = report.skipped_checks()
+        if skipped:
+            console.print("\n[dim]Not checked (requires a live URL):[/dim]")
+            for check in skipped:
+                console.print(f"  [dim]- {check.name}: {check.skipped_reason}[/dim]")
+
+    if fail_on_blocking and report.blocking_findings():
+        raise typer.Exit(1)
+
+
+@seo_app.command("report")
+def seo_report_cmd(
+    ctx: typer.Context,
+    report_id: str = typer.Argument(...),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """Show a saved SEO report."""
+    from uloop.seo import SeoReport
+
+    root = _root(path)
+    report_path = root / ".loop" / "seo" / f"{report_id}.json"
+    if not report_path.is_file():
+        raise typer.BadParameter(f"unknown SEO report: {report_id}")
+    report = SeoReport.model_validate_json(report_path.read_text(encoding="utf-8"))
+    if ctx.obj["json"]:
+        _emit(report.model_dump(mode="json"), as_json=True)
+        return
+    console.print(f"[bold]{report.report_id}[/bold]  root={report.root}")
+    console.print(f"Pages: {len(report.pages)}  counts: {report.counts_by_severity()}")
+    table = Table("Severity", "Check", "Location", "Issue")
+    for finding in report.all_findings():
+        table.add_row(finding.severity.value, finding.check, finding.location[:26], finding.message[:60])
+    console.print(table)
+
+
+aeo_app = typer.Typer(help="Answer-engine optimization (AEO) auditing")
+app.add_typer(aeo_app, name="aeo")
+
+
+@aeo_app.command("audit")
+def aeo_audit_cmd(
+    ctx: typer.Context,
+    site: Path = typer.Argument(..., metavar="BUILD_DIR"),
+    subject_name: str | None = typer.Option(None, "--subject-name", help="Business/entity name"),
+    require_provenance: bool = typer.Option(False, "--require-provenance"),
+    fail_on_blocking: bool = typer.Option(False, "--fail-on-blocking"),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """Audit built HTML for answer-engine readiness.
+
+    Checks question coverage, direct/self-contained answers, FAQ schema
+    parity with visible content, entity clarity, and provenance signals.
+    Provenance is a presence check only -- it cannot verify that a stated
+    author or date is truthful.
+    """
+    from uloop.aeo import AeoOptions, audit_aeo
+
+    root = _root(path)
+    report = audit_aeo(
+        site,
+        options=AeoOptions(subject_name=subject_name, require_provenance=require_provenance),
+    )
+    reports_dir = root / ".loop" / "aeo"
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    (reports_dir / f"{report.report_id}.json").write_text(
+        report.model_dump_json(indent=2), encoding="utf-8"
+    )
+
+    if ctx.obj["json"]:
+        _emit(report.model_dump(mode="json"), as_json=True)
+    else:
+        counts = report.counts_by_severity()
+        questions = sum(len(p.question_blocks) for p in report.pages)
+        console.print(f"[bold]AEO report:[/bold] {report.report_id}")
+        console.print(f"Pages: {len(report.pages)}   question blocks found: {questions}")
+        console.print(
+            "Findings: "
+            f"[red]{counts['critical']} critical[/red], "
+            f"[yellow]{counts['high']} high[/yellow], "
+            f"{counts['medium']} medium, {counts['low']} low"
+        )
+        findings = report.all_findings()
+        if findings:
+            table = Table("Severity", "Check", "Location", "Issue", "Fix")
+            for finding in findings[:40]:
+                table.add_row(
+                    finding.severity.value,
+                    finding.check,
+                    finding.location[:22],
+                    finding.message[:50],
+                    finding.remediation[:50],
+                )
+            console.print(table)
+        skipped = report.skipped_checks()
+        if skipped:
+            console.print("\n[dim]Not checked:[/dim]")
+            for check in skipped:
+                console.print(f"  [dim]- {check.name}: {check.skipped_reason}[/dim]")
+
+    if fail_on_blocking and report.blocking_findings():
+        raise typer.Exit(1)
+
+
+@aeo_app.command("report")
+def aeo_report_cmd(
+    ctx: typer.Context,
+    report_id: str = typer.Argument(...),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """Show a saved AEO report."""
+    from uloop.aeo import AeoReport
+
+    root = _root(path)
+    report_path = root / ".loop" / "aeo" / f"{report_id}.json"
+    if not report_path.is_file():
+        raise typer.BadParameter(f"unknown AEO report: {report_id}")
+    report = AeoReport.model_validate_json(report_path.read_text(encoding="utf-8"))
+    if ctx.obj["json"]:
+        _emit(report.model_dump(mode="json"), as_json=True)
+        return
+    console.print(f"[bold]{report.report_id}[/bold]  root={report.root}")
+    console.print(f"counts: {report.counts_by_severity()}")
+    table = Table("Severity", "Check", "Location", "Issue")
+    for finding in report.all_findings():
+        table.add_row(finding.severity.value, finding.check, finding.location[:24], finding.message[:60])
+    console.print(table)
+
+
+security_app = typer.Typer(help="Security orchestration: scan, triage, SBOM")
+app.add_typer(security_app, name="security")
+
+
+@security_app.command("scan")
+def security_scan_cmd(
+    ctx: typer.Context,
+    target: Path = typer.Argument(Path("."), metavar="TARGET"),
+    fail_on_blocking: bool = typer.Option(False, "--fail-on-blocking"),
+    no_sbom: bool = typer.Option(False, "--no-sbom"),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """Run all installed scanners, normalize and deduplicate findings.
+
+    Reports coverage explicitly: an empty result from zero installed
+    scanners is never presented as a clean codebase.
+    """
+    from uloop.security import SecurityOrchestrator
+
+    root = _root(path)
+    report = SecurityOrchestrator().scan(target, include_sbom=not no_sbom)
+
+    reports_dir = root / ".loop" / "security"
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    (reports_dir / f"{report.report_id}.json").write_text(
+        report.model_dump_json(indent=2), encoding="utf-8"
+    )
+
+    if ctx.obj["json"]:
+        _emit(report.model_dump(mode="json"), as_json=True)
+    else:
+        counts = report.counts_by_severity()
+        console.print(f"[bold]Security report:[/bold] {report.report_id}")
+        console.print(
+            "Open findings: "
+            f"[red]{counts['critical']} critical[/red], "
+            f"[yellow]{counts['high']} high[/yellow], "
+            f"{counts['medium']} medium, {counts['low']} low"
+        )
+        scan_table = Table("Scanner", "Ran", "Parsed", "Note")
+        for run in report.scanner_runs:
+            scan_table.add_row(
+                run.name,
+                "yes" if run.ran else "no",
+                str(run.findings_parsed),
+                (run.error or run.skipped_reason or "-")[:52],
+            )
+        console.print(scan_table)
+        findings = report.open_findings()
+        if findings:
+            table = Table("Severity", "Category", "Scanners", "Location", "Issue", "Fix")
+            for finding in findings[:40]:
+                table.add_row(
+                    finding.severity.value,
+                    finding.category.value,
+                    ",".join(finding.scanners_reporting)[:16],
+                    (finding.location or finding.package or "-")[:22],
+                    finding.title[:40],
+                    finding.remediation[:40],
+                )
+            console.print(table)
+        if report.sbom:
+            console.print(f"\nSBOM components: {len(report.sbom)}")
+        console.print(f"\n[dim]{report.coverage_statement()}[/dim]")
+
+    if fail_on_blocking and report.blocking_findings():
+        raise typer.Exit(1)
+
+
+@security_app.command("report")
+def security_report_cmd(
+    ctx: typer.Context,
+    report_id: str = typer.Argument(...),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """Show a saved security report."""
+    from uloop.security import ScanReport
+
+    root = _root(path)
+    report_path = root / ".loop" / "security" / f"{report_id}.json"
+    if not report_path.is_file():
+        raise typer.BadParameter(f"unknown security report: {report_id}")
+    report = ScanReport.model_validate_json(report_path.read_text(encoding="utf-8"))
+    if ctx.obj["json"]:
+        _emit(report.model_dump(mode="json"), as_json=True)
+        return
+    console.print(f"[bold]{report.report_id}[/bold]  root={report.root}")
+    table = Table("Severity", "Category", "Scanners", "Location", "Issue")
+    for finding in report.open_findings():
+        table.add_row(
+            finding.severity.value,
+            finding.category.value,
+            ",".join(finding.scanners_reporting)[:18],
+            (finding.location or finding.package or "-")[:24],
+            finding.title[:50],
+        )
+    console.print(table)
+    console.print(f"\n[dim]{report.coverage_statement()}[/dim]")
+
+
+@security_app.command("sbom")
+def security_sbom_cmd(
+    ctx: typer.Context,
+    target: Path = typer.Argument(Path("."), metavar="TARGET"),
+) -> None:
+    """Generate a dependency inventory from manifests on disk.
+
+    Manifest-based: reports declared dependencies. Not a resolved,
+    transitive SBOM.
+    """
+    from uloop.security.normalizers import extract_sbom
+
+    components = extract_sbom(target)
+    if ctx.obj["json"]:
+        _emit([c.model_dump(mode="json") for c in components], as_json=True)
+        return
+    if not components:
+        console.print("No dependency manifests found (requirements.txt, package.json, pyproject.toml).")
+        return
+    table = Table("Ecosystem", "Name", "Version", "Source")
+    for component in components:
+        table.add_row(component.ecosystem, component.name, component.version or "-", component.source_file)
+    console.print(table)
+    console.print(
+        f"\n{len(components)} declared components. "
+        "[dim]Manifest-derived; transitive dependencies are not resolved.[/dim]"
+    )
+
+
+@app.command("integrations")
+def integrations_cmd(ctx: typer.Context) -> None:
+    """Show optional open-source accelerators without making them core dependencies."""
+    items = [item.model_dump(mode="json") for item in integration_catalog()]
+    if ctx.obj["json"]:
+        _emit(items, as_json=True)
+        return
+    table = Table("Integration", "Category", "Status", "Purpose")
+    for item in items:
+        table.add_row(item["name"], item["category"], item["status"], item["purpose"])
+    console.print(table)

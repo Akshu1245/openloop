@@ -1,0 +1,4 @@
+﻿name: pr-babysitter
+risk: medium
+autonomy: L2
+verification: [git, tests, anti_cheat]

@@ -1,0 +1,1 @@
+﻿Babysit open pull requests: check CI, summarize failures, propose bounded repairs.

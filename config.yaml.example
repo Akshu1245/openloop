@@ -1,0 +1,129 @@
+# Universal Loop — default configuration
+# Host-native mode: NO external model API keys required.
+
+intelligence:
+  mode: host_native
+  model: inherited
+  inherit_authentication: true
+  inherit_model: true
+  external_calls: false
+  external_model_calls: false
+  provider_fallback: false
+
+autonomy:
+  level: L2
+  safe_mode: true
+  l3_min_readiness: 85
+  allow_unattended: false
+
+host:
+  default: auto
+  preferred_order:
+    - claude_code
+    - codex
+    - gemini
+    - opencode
+    - jcode
+    - krater
+    - goose
+    - aider
+    - openhands
+    - subprocess
+    - prompt_file
+  timeout_seconds: 1800
+
+budget:
+  max_iterations: 8
+  max_duration_minutes: 120
+  max_changed_files: 80
+  max_changed_lines: 5000
+  max_usd_per_run: null
+  no_progress_streak: 2
+
+hitl:
+  safe_mode: true
+  gates:
+    - dependency_install
+    - destructive_file_ops
+    - database_migration
+    - auth_change
+    - billing_change
+    - external_message
+    - package_publish
+    - pr_merge
+    - protected_branch_push
+    - cloud_deploy
+    - production_access
+    - secret_access
+    - enable_external_mode
+    - budget_exceeded
+    - l3_unattended
+
+verify:
+  run_format: true
+  run_lint: true
+  lint_required: false  # optional lint: failure is warning; set true to block
+  run_typecheck: true
+  typecheck_required: false
+  run_unit_tests: true
+  unit_tests_required: true
+  run_build: false
+  build_required: false
+  run_secret_scan: true
+  secret_scan_required: false
+  run_semgrep: true
+  semgrep_required: false
+  run_trivy: true
+  trivy_required: false
+  run_a11y: true
+  a11y_required: false
+  anti_cheat: true
+  anti_cheat_required: true
+  block_unavailable_required: true
+
+security:
+  gitleaks: true
+  semgrep: true
+  trivy: true
+
+design:
+  enabled: true
+  catalog_path: .loop/design-catalog
+  max_references: 3
+  require_screenshots: true
+  auto_fetch_catalog: false
+
+trusted_sources:
+  allow_network: false
+  allowlists:
+    - https://github.com/VoltAgent/awesome-design-md
+  secret_path_blocklist:
+    - .ssh
+    - .aws
+    - .gnupg
+    - .env
+    - credentials.json
+    - id_rsa
+
+paths:
+  loop_dir: .loop
+  runs: .loop/runs
+  worktrees: .loop/worktrees
+  evidence: .loop/evidence
+  memory: .loop/memory
+  decisions: .loop/decisions
+  failures: .loop/failures
+  skills_source: .loop/skills-source
+  design_catalog: .loop/design-catalog
+  state_db: .loop/state.db
+
+strategy: native
+notify_webhook: null
+
+# Multi-agent task graph foundation. Execution remains host-native.
+orchestration:
+  enabled: true
+  max_parallel_jobs: 3
+  require_discovery_answers: true
+  independent_review_for_medium_risk: true
+  jobs_db: .loop/jobs.db

@@ -1,0 +1,4 @@
+﻿name: ui-design-build
+risk: medium
+autonomy: L2
+verification: [git, tests, anti_cheat]

@@ -1,0 +1,1 @@
+﻿Sweep CI failures: reproduce locally, emit bounded repair prompts, verify tests.

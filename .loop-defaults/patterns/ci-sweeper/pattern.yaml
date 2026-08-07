@@ -1,0 +1,4 @@
+﻿name: ci-sweeper
+risk: medium
+autonomy: L2
+verification: [git, tests, anti_cheat]

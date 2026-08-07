@@ -1,0 +1,8 @@
+services:
+  loop:
+    build: .
+    volumes:
+      - .:/workspace
+    working_dir: /workspace
+    entrypoint: ["loop"]
+    command: ["doctor"]

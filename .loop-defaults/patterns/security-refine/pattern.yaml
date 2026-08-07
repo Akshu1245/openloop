@@ -1,0 +1,4 @@
+﻿name: security-refine
+risk: high
+autonomy: L2
+verification: [git, tests, anti_cheat]
