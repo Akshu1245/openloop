@@ -4,11 +4,9 @@
 
 No external model API keys are required in the default `host_native` mode. The loop inherits the host’s authentication, model, and tools. Unsupported automation falls back honestly to prompt-file mode.
 
-[![CI](https://github.com/REPLACE_WITH_OWNER/universal-loop/actions/workflows/ci.yml/badge.svg)](https://github.com/REPLACE_WITH_OWNER/universal-loop/actions/workflows/ci.yml)
+[![CI](https://github.com/Akshu1245/openloop/actions/workflows/ci.yml/badge.svg)](https://github.com/Akshu1245/openloop/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](pyproject.toml)
-
-> After you push to GitHub, replace `REPLACE_WITH_OWNER` in this README and in `pyproject.toml` with your GitHub username or org.
 
 ## Why
 
@@ -35,8 +33,8 @@ loop CLI  →  Control Engine (phased, persisted)
 ### Windows PowerShell
 
 ```powershell
-git clone https://github.com/REPLACE_WITH_OWNER/universal-loop.git
-cd universal-loop
+git clone https://github.com/Akshu1245/openloop.git
+cd openloop
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -e ".[dev]"
@@ -50,8 +48,8 @@ loop report
 ### Linux / macOS
 
 ```bash
-git clone https://github.com/REPLACE_WITH_OWNER/universal-loop.git
-cd universal-loop
+git clone https://github.com/Akshu1245/openloop.git
+cd openloop
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"

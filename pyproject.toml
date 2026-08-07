@@ -57,10 +57,10 @@ dev = [
 security = []
 
 [project.urls]
-Homepage = "https://github.com/REPLACE_WITH_OWNER/universal-loop"
-Documentation = "https://github.com/REPLACE_WITH_OWNER/universal-loop/tree/main/docs"
-Repository = "https://github.com/REPLACE_WITH_OWNER/universal-loop"
-Issues = "https://github.com/REPLACE_WITH_OWNER/universal-loop/issues"
+Homepage = "https://github.com/Akshu1245/openloop"
+Documentation = "https://github.com/Akshu1245/openloop/tree/main/docs"
+Repository = "https://github.com/Akshu1245/openloop"
+Issues = "https://github.com/Akshu1245/openloop/issues"
 
 [project.scripts]
 loop = "uloop.cli:app"
