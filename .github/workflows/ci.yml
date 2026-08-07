@@ -11,7 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python-version: ["3.11", "3.12"]
+        python-version: ["3.11", "3.12", "3.13"]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -28,3 +28,29 @@ jobs:
 
       - name: Pytest
         run: pytest -q --cov=uloop --cov-report=term-missing --cov-fail-under=70
+
+  wheel:
+    # Guards the install-layout regression: readiness checks must work from an
+    # installed wheel, where the repository's src/ tree does not exist.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build distributions
+        run: |
+          pip install build twine
+          python -m build
+          twine check dist/*
+
+      - name: Install wheel in a clean prefix and score readiness
+        run: |
+          python -m venv /tmp/wheelenv
+          /tmp/wheelenv/bin/pip install dist/*.whl
+          /tmp/wheelenv/bin/python .github/scripts/check_wheel_readiness.py
+
+      - name: CLI smoke test
+        run: /tmp/wheelenv/bin/loop --help

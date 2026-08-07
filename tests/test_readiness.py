@@ -44,7 +44,7 @@ def test_resume_category_is_not_hardcoded(tmp_path: Path):
     """The old implementation was `cats["resume"] = 5` with no check at
     all. Prove the new one actually varies by feeding it real vs.
     missing/unhardened store files."""
-    hardened_dir = tmp_path / "hardened_pkg" / "src" / "uloop"
+    hardened_dir = tmp_path / "hardened_pkg"
     (hardened_dir / "orchestration").mkdir(parents=True)
     (hardened_dir / "memory").mkdir(parents=True)
     (hardened_dir / "orchestration" / "store.py").write_text(
@@ -57,7 +57,7 @@ def test_resume_category_is_not_hardcoded(tmp_path: Path):
     )
     assert _score_resume(tmp_path / "hardened_pkg") == 5
 
-    partial_dir = tmp_path / "partial_pkg" / "src" / "uloop"
+    partial_dir = tmp_path / "partial_pkg"
     (partial_dir / "orchestration").mkdir(parents=True)
     (partial_dir / "memory").mkdir(parents=True)
     (partial_dir / "orchestration" / "store.py").write_text(
@@ -66,7 +66,7 @@ def test_resume_category_is_not_hardcoded(tmp_path: Path):
     (partial_dir / "memory" / "store.py").write_text("# no hardening here\n", encoding="utf-8")
     assert _score_resume(tmp_path / "partial_pkg") == 2
 
-    unhardened_dir = tmp_path / "unhardened_pkg" / "src" / "uloop"
+    unhardened_dir = tmp_path / "unhardened_pkg"
     (unhardened_dir / "orchestration").mkdir(parents=True)
     (unhardened_dir / "memory").mkdir(parents=True)
     (unhardened_dir / "orchestration" / "store.py").write_text("# plain\n", encoding="utf-8")
@@ -85,16 +85,16 @@ def test_resume_score_reflects_this_repos_real_state(tmp_path: Path):
 
 
 def test_multi_agent_score_scales_with_role_file_count(tmp_path: Path):
-    empty_pkg = tmp_path / "empty_pkg" / "src" / "uloop" / "agent_defs"
+    empty_pkg = tmp_path / "empty_pkg" / "agent_defs"
     empty_pkg.mkdir(parents=True)
     assert _score_multi_agent(tmp_path / "empty_pkg") == 0
 
-    one_role_pkg = tmp_path / "one_role_pkg" / "src" / "uloop" / "agent_defs"
+    one_role_pkg = tmp_path / "one_role_pkg" / "agent_defs"
     one_role_pkg.mkdir(parents=True)
     (one_role_pkg / "solo_agent.md").write_text("---\nname: solo\n---\n", encoding="utf-8")
     assert _score_multi_agent(tmp_path / "one_role_pkg") == 2
 
-    three_role_pkg = tmp_path / "three_role_pkg" / "src" / "uloop" / "agent_defs"
+    three_role_pkg = tmp_path / "three_role_pkg" / "agent_defs"
     three_role_pkg.mkdir(parents=True)
     for name in ("a", "b", "c"):
         (three_role_pkg / f"{name}_agent.md").write_text("---\nname: x\n---\n", encoding="utf-8")
@@ -126,3 +126,55 @@ def test_readiness_total_stays_within_bounds(tmp_path: Path):
     explicitly since the raw category sum now exceeds 100 by design)."""
     report = compute_readiness(_init_project(tmp_path))
     assert 0 <= report.score <= 100
+
+
+def test_score_is_weight_normalized_not_clipped(tmp_path: Path):
+    """Regression: the old implementation summed categories whose designed
+    maximum exceeded 100 and then clipped with min(100, total). That let a
+    project with zero security tooling still report ~99/100 and slip past
+    the L3 gate. Normalization must keep every category honest."""
+    from uloop.readiness.score import CATEGORY_WEIGHTS
+
+    report = compute_readiness(_init_project(tmp_path))
+    assert set(report.categories) == set(CATEGORY_WEIGHTS)
+    for name, value in report.categories.items():
+        assert 0 <= value <= CATEGORY_WEIGHTS[name], name
+    expected = round(
+        100 * sum(report.categories.values()) / sum(CATEGORY_WEIGHTS.values())
+    )
+    assert report.score == expected
+    assert 0 <= report.score <= 100
+
+
+def test_l3_requires_security_tooling(tmp_path: Path, monkeypatch):
+    """Unattended autonomy must never be advertised without a secret
+    scanner, no matter how high the numeric score is."""
+    import uloop.readiness.score as score_mod
+
+    project = _init_project(tmp_path)
+
+    monkeypatch.setattr(score_mod, "_tool_on_path", lambda name: True)
+    permissive = compute_readiness(project)
+    assert permissive.categories["security_tooling"] >= score_mod.L3_MIN_SECURITY_SCORE
+
+    monkeypatch.setattr(
+        score_mod,
+        "_tool_on_path",
+        lambda name: name not in ("gitleaks", "semgrep", "trivy"),
+    )
+    insecure = compute_readiness(project)
+    assert insecure.categories["security_tooling"] == 0
+    assert insecure.safe_autonomy != "L3"
+    assert any("Unattended (L3)" in w for w in insecure.warnings)
+
+
+def test_package_paths_resolve_outside_src_layout():
+    """Readiness checks must work for a wheel installed into site-packages,
+    where the repository's src/ layout does not exist."""
+    from uloop.readiness.score import _package_dir
+
+    pkg_dir = _package_dir()
+    assert pkg_dir.name == "uloop"
+    assert (pkg_dir / "orchestration" / "store.py").is_file()
+    assert (pkg_dir / "memory" / "store.py").is_file()
+    assert (pkg_dir / "agent_defs").is_dir()

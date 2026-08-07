@@ -2,6 +2,20 @@
 
 All notable changes to this project are documented in this file.
 
+## 0.1.2 — 2026-08-07
+
+### Fixed (readiness honesty)
+
+- **Score inflation** — `compute_readiness` summed categories whose designed maxima exceeded 100 and then clipped with `min(100, total)`. A project with **zero** security tooling could still report 99/100 and pass the `l3_min_readiness` gate for unattended runs. The score is now normalized against an explicit `CATEGORY_WEIGHTS` table, and every category value is clamped to its own weight.
+- **Install-layout path resolution** — `resume`, `parallel_engine`, `multi_agent`, `skills`, and `design_pipeline` checks resolved paths through `parents[3] / "src" / "uloop"`, which only exists in a source checkout. Installed wheels silently scored 0 on real features. Paths now resolve from the package directory, with repo-only checks (`README.md`, `tests/`) falling back to distribution metadata.
+- **L3 security gate** — unattended autonomy is now withheld (with an explicit warning) unless at least one secret scanner is available, regardless of the numeric score.
+
+### Added
+
+- `CATEGORY_WEIGHTS` and `L3_MIN_SECURITY_SCORE` as public, inspectable constants.
+- Regression tests covering weight normalization, the L3 security gate, and package-relative path resolution.
+- Dependabot config and a feature-request issue template.
+
 ## 0.1.1 — 2026-08-07
 
 ### Fixed (Windows readiness + data-loss guards)

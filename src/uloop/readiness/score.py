@@ -11,6 +11,58 @@ from uloop.config import load_config
 from uloop.hosts.registry import detect_all
 from uloop.models import AutonomyLevel
 
+#: Designed maximum for every scored category. `compute_readiness` normalizes
+#: the raw sum against the sum of these weights instead of clipping at 100, so
+#: adding a new category can never silently inflate (or hide) a weak repo.
+CATEGORY_WEIGHTS: dict[str, int] = {
+    "configuration": 10,
+    "state_storage": 10,
+    "host_detection": 15,
+    "worktree_support": 10,
+    "verification": 10,
+    "security_tooling": 10,
+    "skills": 5,
+    "design_pipeline": 5,
+    "approvals_budgets": 10,
+    "resume": 5,
+    "parallel_engine": 5,
+    "multi_agent": 5,
+    "tests_docs": 10,
+}
+
+#: Minimum security-tooling score required before unattended (L3) autonomy is
+#: offered. Without at least one secret scanner, unattended runs can push
+#: credentials; readiness must never advertise L3 in that state.
+L3_MIN_SECURITY_SCORE = 4
+
+
+def _package_dir() -> Path:
+    """Directory containing the installed `uloop` package.
+
+    Works for both the src/ development layout and a wheel installed into
+    site-packages, where `parents[3]` is not the repository root.
+    """
+    return Path(__file__).resolve().parents[1]
+
+
+def _repo_root() -> Path | None:
+    """Repository root when running from a source checkout, else None."""
+    for candidate in _package_dir().resolve().parents:
+        if (candidate / "pyproject.toml").is_file() or (candidate / ".git").exists():
+            return candidate
+    return None
+
+
+def _defaults_dir() -> Path | None:
+    """Locate bundled `.loop-defaults`, in-package or in the repo checkout."""
+    for base in (_package_dir(), _repo_root()):
+        if base is None:
+            continue
+        candidate = base / ".loop-defaults"
+        if candidate.is_dir():
+            return candidate
+    return None
+
 
 @dataclass
 class ReadinessReport:
@@ -35,12 +87,12 @@ def _tool_on_path(name: str) -> bool:
     return False
 
 
-def _score_resume(pkg_root: Path) -> int:
+def _score_resume(pkg_dir: Path) -> int:
     """Real check, not a constant: does resume/checkpoint correctness
     actually have the concurrency hardening (WAL + busy timeout) it
     depends on wired into both backing stores?"""
-    orchestration_store = pkg_root / "src" / "uloop" / "orchestration" / "store.py"
-    memory_store = pkg_root / "src" / "uloop" / "memory" / "store.py"
+    orchestration_store = pkg_dir / "orchestration" / "store.py"
+    memory_store = pkg_dir / "memory" / "store.py"
 
     def _hardened(path: Path) -> bool:
         if not path.is_file():
@@ -78,8 +130,8 @@ def _score_parallel_engine() -> int:
         return 3
 
 
-def _score_multi_agent(pkg_root: Path) -> int:
-    agent_defs = pkg_root / "src" / "uloop" / "agent_defs"
+def _score_multi_agent(pkg_dir: Path) -> int:
+    agent_defs = pkg_dir / "agent_defs"
     if not agent_defs.is_dir():
         return 0
     count = len(list(agent_defs.glob("*.md")))
@@ -168,16 +220,21 @@ def compute_readiness(project_root: Path) -> ReadinessReport:
     cats["security_tooling"] = sec
 
     # skills (5)
+    pkg_dir = _package_dir()
+    defaults_dir = _defaults_dir()
     skills_dir = project_root / ".loop" / "skills-source"
-    defaults = Path(__file__).resolve().parents[3] / ".loop-defaults" / "skills-source"
-    sk = 5 if (skills_dir.exists() and any(skills_dir.rglob("SKILL.md"))) or defaults.exists() else 1
+    has_local_skills = skills_dir.is_dir() and any(skills_dir.rglob("SKILL.md"))
+    has_default_skills = defaults_dir is not None and (defaults_dir / "skills-source").is_dir()
+    sk = 5 if has_local_skills or has_default_skills else 1
     cats["skills"] = sk
+    if sk < 5:
+        warnings.append("No skills source found; agents run without reusable skills")
 
     # design pipeline (5)
-    design = 3 if (Path(__file__).resolve().parents[3] / "src" / "uloop" / "design").exists() else 0
-    if (project_root / ".loop" / "design-catalog").exists() or (
-        Path(__file__).resolve().parents[3] / ".loop-defaults" / "design-catalog"
-    ).exists():
+    design = 3 if (pkg_dir / "design").is_dir() else 0
+    if (project_root / ".loop" / "design-catalog").is_dir() or (
+        defaults_dir is not None and (defaults_dir / "design-catalog").is_dir()
+    ):
         design = 5
     cats["design_pipeline"] = design
 
@@ -191,27 +248,41 @@ def compute_readiness(project_root: Path) -> ReadinessReport:
     # concurrency hardening (WAL + busy timeout) that resume/checkpoint
     # correctness under parallel execution actually depends on is wired
     # into both stores that back it.
-    pkg_root = Path(__file__).resolve().parents[3]
-    cats["resume"] = _score_resume(pkg_root)
+    cats["resume"] = _score_resume(pkg_dir)
 
     # parallel execution engine (5) -- Phase 6 headline feature; previously
     # had no readiness category at all.
     cats["parallel_engine"] = _score_parallel_engine()
 
     # multi-agent role definitions (5) -- same gap for the agent-role system.
-    cats["multi_agent"] = _score_multi_agent(pkg_root)
+    cats["multi_agent"] = _score_multi_agent(pkg_dir)
 
     # tests/docs of uloop itself (10) — project under test may vary
     docs = 0
-    if (pkg_root / "README.md").exists():
+    repo_root = _repo_root()
+    if repo_root is not None and (repo_root / "README.md").is_file():
         docs += 5
-    if (pkg_root / "tests").exists():
+    if repo_root is not None and (repo_root / "tests").is_dir():
         docs += 5
+    if docs == 0:
+        # Installed as a wheel: no checkout to inspect, but a resolvable
+        # distribution version is evidence of a packaged, tested release.
+        try:
+            from importlib.metadata import version
+
+            version("universal-loop")
+            docs = 8
+        except Exception:  # noqa: BLE001 -- readiness must never crash
+            docs = 0
     cats["tests_docs"] = docs
 
-    total = sum(cats.values())
-    # normalize if over 100 due to weighting (max designed = 100)
-    total = min(100, total)
+    # Normalize against the designed weights rather than clipping at 100.
+    # Clipping let a repo with zero security tooling still report 99/100 and
+    # slip past the L3 gate; normalization keeps every category honest.
+    for name, value in cats.items():
+        cats[name] = max(0, min(CATEGORY_WEIGHTS.get(name, value), value))
+    max_total = sum(CATEGORY_WEIGHTS.get(name, value) for name, value in cats.items())
+    total = round(100 * sum(cats.values()) / max_total) if max_total else 0
 
     # unique top 3 actions
     top: list[str] = []
@@ -225,7 +296,18 @@ def compute_readiness(project_root: Path) -> ReadinessReport:
     if len(top) < 3:
         top.append("Add repository-specific acceptance rules under .loop/")
 
-    if total >= cfg.autonomy.l3_min_readiness and not blockers and cfg.autonomy.allow_unattended:
+    l3_security_ok = cats["security_tooling"] >= L3_MIN_SECURITY_SCORE
+    if not l3_security_ok:
+        warnings.append(
+            "Unattended (L3) autonomy withheld: install a secret scanner "
+            "(gitleaks) before running without review"
+        )
+    if (
+        total >= cfg.autonomy.l3_min_readiness
+        and not blockers
+        and cfg.autonomy.allow_unattended
+        and l3_security_ok
+    ):
         safe = AutonomyLevel.L3.value
     elif total >= 50 and not any("config.yaml" in b for b in blockers):
         safe = AutonomyLevel.L2.value
