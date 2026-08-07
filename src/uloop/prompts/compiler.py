@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from uloop.discipline.charter import render_charter, render_declaration_protocol
 from uloop.models import HostTask
 
 
@@ -92,6 +93,12 @@ def compile_prompt(task: HostTask) -> str:
 
     lines += [
         "",
+        "## Engineering discipline (contract)",
+        render_charter(),
+        "",
+        "## Declaration protocol",
+        render_declaration_protocol(),
+        "",
         "## Stop condition",
         task.stop_condition,
         "",
@@ -99,6 +106,8 @@ def compile_prompt(task: HostTask) -> str:
         "When finished (or blocked), leave a short status note at the end of your session.",
         "The Loop control plane will collect git evidence and run deterministic verification.",
         "Do not claim success without evidence.",
+        "Your diff is scored against the four discipline principles above; the report",
+        "is written to .loop/evidence/<run-id>/discipline.json.",
         "",
     ]
     return "\n".join(lines)

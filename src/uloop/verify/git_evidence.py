@@ -34,6 +34,33 @@ def collect_diff(worktree: Path) -> dict:
     }
 
 
+def collect_unified_diff(worktree: Path, *, max_chars: int = 2_000_000) -> str:
+    """Full unified diff (tracked changes plus intent-to-add), bounded in size.
+
+    `git diff` alone omits untracked files, which is exactly where an agent's
+    new code lives; `--intent-to-add` on a dry-run add would mutate the index,
+    so untracked files are appended as synthetic create hunks instead.
+    """
+    _code, tracked = _run(["git", "diff"], worktree)
+    parts = [tracked or ""]
+    code, untracked = _run(["git", "ls-files", "--others", "--exclude-standard"], worktree)
+    if code == 0:
+        for rel in untracked.splitlines():
+            rel = rel.strip()
+            if not rel:
+                continue
+            target = worktree / rel
+            try:
+                if not target.is_file() or target.stat().st_size > 400_000:
+                    continue
+                body = target.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            parts.append(f"diff --git a/{rel} b/{rel}\n--- /dev/null\n+++ b/{rel}")
+            parts.extend("+" + line for line in body.splitlines())
+    return "\n".join(parts)[:max_chars]
+
+
 def write_diff_evidence(worktree: Path, evidence_dir: Path) -> Path:
     evidence_dir.mkdir(parents=True, exist_ok=True)
     data = collect_diff(worktree)

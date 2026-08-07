@@ -51,7 +51,7 @@ from uloop.models import (
 )
 from uloop.security.redaction import redact_json
 from uloop.skills.loader import compose_skills_block, load_skills, project_skill_for_host
-from uloop.verify.git_evidence import collect_diff
+from uloop.verify.git_evidence import collect_diff, collect_unified_diff
 from uloop.verify.implementation import classify_changed_files, collect_implementation_evidence
 from uloop.verify.runners import run_verification
 
@@ -696,6 +696,7 @@ class LoopEngine:
             verification.checks["implementation"] = root_ver.checks.get("implementation")
         self._apply_goal_evaluation(run, verification)
         self._last_verification = verification
+        self._run_discipline(run, wt, evidence_dir, verification.ok)
         # Defense in depth on top of the redaction _run() already applies
         # to individual command output: redact the fully-assembled
         # verification payload as well before it's persisted into run
@@ -708,6 +709,51 @@ class LoopEngine:
             json.dumps(redacted, indent=2), encoding="utf-8"
         )
         return transition(self.store, run, Phase.CRITIC_REVIEW)
+
+    def _run_discipline(
+        self, run: RunRecord, worktree: Path, evidence_dir: Path, verification_ok: bool
+    ) -> None:
+        """Score the diff against the discipline charter (Karpathy principles).
+
+        Advisory below L3 — findings land in evidence and run warnings. At L3
+        nobody is watching, so the gates are strict and a failure blocks the run
+        exactly like a failing test.
+        """
+        try:
+            from uloop.discipline import gates as discipline_gates
+            from uloop.discipline.ledger import journal_declarations, read_session_declarations
+
+            run_dir = self.cfg.project_root / ".loop" / "runs" / run.run_id
+            declarations = read_session_declarations(
+                [
+                    run_dir / "HOST_NOTE.md",
+                    run_dir / "host_stdout.log",
+                    run_dir / "SESSION_NOTE.md",
+                    evidence_dir / "host_output.txt",
+                ]
+            )
+            strict = run.metadata.get("autonomy") == AutonomyLevel.L3.value
+            report = discipline_gates.evaluate(
+                run_id=run.run_id,
+                diff=collect_unified_diff(worktree),
+                allowed_files=list(run.metadata.get("allowed_files") or []),
+                declarations=declarations,
+                verification_ok=verification_ok,
+                strict=strict,
+            )
+            discipline_gates.write_report(evidence_dir, report)
+            journal_declarations(self.cfg.project_root, run.run_id, declarations)
+            run.metadata["discipline"] = report.to_dict()
+            for gate in report.warnings:
+                run.warnings.append(f"discipline_{gate.name}:{gate.detail}")
+            if strict and report.failures:
+                detail = "; ".join(f"{g.name}: {g.detail}" for g in report.failures)
+                run.warnings.append(f"discipline_failed:{detail}")
+                if self._last_verification is not None:
+                    self._last_verification.ok = False
+                    self._last_verification.failures.append(f"discipline gates failed — {detail}")
+        except Exception as exc:  # noqa: BLE001
+            run.warnings.append(f"discipline_soft_fail:{exc}")
 
     def _phase_critic(self, run: RunRecord) -> RunRecord:
         v = self._last_verification

@@ -150,6 +150,18 @@ No model call in the learning path — proposals are derived from the run record
 
 See [docs/context-engineering.md](docs/context-engineering.md).
 
+### Discipline plane — coding principles with a verifier
+
+Karpathy's four LLM-coding principles (think before coding, simplicity first, surgical changes, goal-driven execution) are injected into every bounded-execution prompt as a contract, and each one has a deterministic gate that runs on the resulting diff: size and abstraction budgets, speculative-code shapes, out-of-scope files, orphaned comment deletions, formatting-only churn, and a required declaration block naming every assumption and unresolved ambiguity. Advisory at L1/L2, blocking at L3.
+
+```bash
+loop discipline charter                # the contract, as injected
+loop discipline check --allow 'src/*'  # score the working tree (CI-ready exit code)
+loop discipline journal                # what have my agents been assuming?
+```
+
+See [docs/discipline.md](docs/discipline.md).
+
 ## Design intelligence
 
 Integrates [VoltAgent/awesome-design-md](https://github.com/VoltAgent/awesome-design-md) as **pinned, untrusted reference data**:
@@ -224,6 +236,7 @@ pytest -q --cov=uloop --cov-fail-under=70
 | [docs/compatibility-matrix.md](docs/compatibility-matrix.md) | Host matrix |
 | [docs/multi-agent-orchestration.md](docs/multi-agent-orchestration.md) | Jobs, merge, research/SEO/AEO |
 | [docs/context-engineering.md](docs/context-engineering.md) | Context variables, durable context files, evidence-gated learning |
+| [docs/discipline.md](docs/discipline.md) | The discipline charter, declaration ledger and deterministic diff gates |
 
 ## License
 

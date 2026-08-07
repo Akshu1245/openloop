@@ -2,6 +2,20 @@
 
 All notable changes to this project are documented in this file.
 
+## 0.1.4 — 2026-08-07
+
+### Added (discipline plane)
+
+Andrej Karpathy's four LLM-coding principles, implemented as machine-checked controls instead of prose advice. No model call anywhere in this plane — the same diff and session note always produce the same report.
+
+- **The charter** (`uloop/discipline/charter.py`) — four principles (think before coding, simplicity first, surgical changes, goal-driven execution), each with concrete checks and a named gate, injected into every bounded-execution prompt as a contract rather than a suggestion.
+- **The declaration ledger** (`uloop/discipline/ledger.py`) — the host must end its session with parseable `ASSUMPTION:` / `AMBIGUITY:` / `TRADEOFF:` / `PUSHBACK:` / `OUT_OF_SCOPE:` lines. Silence on a non-trivial diff **fails** the gate: silence is an unmanaged assumption, not certainty. `ASSUMPTION: none` is an explicit, auditable claim. Every block is journalled to `.loop/discipline/DECLARATIONS.jsonl`.
+- **Deterministic diff gates** (`uloop/discipline/gates.py`, `diffscan.py`) — size and new-abstraction budgets, speculative-code shapes (`for future use`, `just in case`), out-of-scope files against the task's `allowed_files`, orphaned comment deletions, and formatting-only churn. Scored 0–100 and written to `.loop/evidence/<run-id>/discipline.{json,md}`.
+- **Autonomy-aware strictness** — advisory at L1/L2 (findings become run warnings); at L3, where nobody is watching, warnings become failures and a failed gate marks the verification failed, so the run cannot claim success. Budget overruns fail at every level.
+- **Untracked-file diffs** — `collect_unified_diff()` appends untracked files as synthetic create hunks, since plain `git diff` omits exactly where an agent's new code lives.
+- **`loop discipline` command group** — `charter`, `check` (non-zero exit on failure, CI-ready), `journal`.
+- [docs/discipline.md](docs/discipline.md) and 11 unit tests covering parsing, each gate, strict promotion, scope claims and diff shapes. Engine integration is soft-fail: a malformed note can never take down a run that would otherwise verify.
+
 ## 0.1.3 — 2026-08-07
 
 ### Added (context engineering plane)

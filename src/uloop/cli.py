@@ -1980,3 +1980,104 @@ def integrations_cmd(ctx: typer.Context) -> None:
     for item in items:
         table.add_row(item["name"], item["category"], item["status"], item["purpose"])
     console.print(table)
+
+
+discipline_app = typer.Typer(
+    help="Engineering discipline: charter, declaration ledger, diff gates",
+)
+app.add_typer(discipline_app, name="discipline")
+
+
+@discipline_app.command("charter")
+def discipline_charter_cmd(ctx: typer.Context) -> None:
+    """Print the discipline contract injected into every bounded-execution prompt."""
+    from uloop.discipline.charter import (
+        PRINCIPLES,
+        render_charter,
+        render_declaration_protocol,
+    )
+
+    if ctx.obj["json"]:
+        _emit(
+            [
+                {
+                    "key": p.key,
+                    "title": p.title,
+                    "rule": p.rule,
+                    "checks": list(p.checks),
+                    "gate": p.gate,
+                }
+                for p in PRINCIPLES
+            ],
+            as_json=True,
+        )
+        return
+    console.print(render_charter())
+    console.print()
+    console.print(render_declaration_protocol())
+
+
+@discipline_app.command("check")
+def discipline_check_cmd(
+    ctx: typer.Context,
+    path: Path | None = typer.Option(None, "--path", help="Project root (default: cwd)"),
+    note: Path | None = typer.Option(
+        None, "--note", help="File containing the host's declaration block"
+    ),
+    allow: list[str] = typer.Option(
+        [], "--allow", help="Glob of files the task was allowed to touch (repeatable)"
+    ),
+    strict: bool = typer.Option(False, "--strict", help="Promote advisory warnings to failures"),
+) -> None:
+    """Score the working-tree diff against the four discipline gates."""
+    from uloop.discipline import gates as discipline_gates
+    from uloop.discipline.ledger import parse_declarations, read_session_declarations
+    from uloop.verify.git_evidence import collect_unified_diff
+
+    root = (path or Path.cwd()).resolve()
+    declarations = (
+        parse_declarations(note.read_text(encoding="utf-8", errors="replace"))
+        if note and note.exists()
+        else read_session_declarations([root / ".loop" / "HOST_NOTE.md"])
+    )
+    report = discipline_gates.evaluate(
+        run_id="working-tree",
+        diff=collect_unified_diff(root),
+        allowed_files=list(allow),
+        declarations=declarations,
+        strict=strict,
+    )
+    if ctx.obj["json"]:
+        _emit(report.to_dict(), as_json=True)
+    else:
+        console.print(report.render_markdown())
+    if report.failures:
+        raise typer.Exit(1)
+
+
+@discipline_app.command("journal")
+def discipline_journal_cmd(
+    ctx: typer.Context,
+    path: Path | None = typer.Option(None, "--path"),
+    limit: int = typer.Option(20, "--limit"),
+) -> None:
+    """Show the declaration ledger — what agents assumed, run by run."""
+    from uloop.discipline.ledger import read_journal
+
+    rows = read_journal((path or Path.cwd()).resolve(), limit=limit)
+    if ctx.obj["json"]:
+        _emit(rows, as_json=True)
+        return
+    if not rows:
+        console.print("[dim]No declarations recorded yet.[/dim]")
+        return
+    table = Table("Run", "Assumptions", "Ambiguities", "Tradeoffs", "Out of scope")
+    for row in rows:
+        table.add_row(
+            str(row.get("run_id", "-")),
+            str(len(row.get("assumptions") or [])),
+            str(len(row.get("ambiguities") or [])),
+            str(len(row.get("tradeoffs") or [])),
+            str(len(row.get("out_of_scope") or [])),
+        )
+    console.print(table)
