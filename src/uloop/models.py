@@ -139,6 +139,13 @@ class HostTask(BaseModel):
     project_facts: list[str] = Field(default_factory=list)
     architecture_decisions: list[str] = Field(default_factory=list)
     skills: list[str] = Field(default_factory=list)
+    # Durable, evidence-backed project context (uloop.context.files) rendered
+    # into the prompt, plus handles of stored artifacts the host slices with
+    # `loop context peek` instead of having them pasted inline.
+    context_files: list[str] = Field(default_factory=list)
+    context_block: str | None = None
+    context_variables: list[str] = Field(default_factory=list)
+    context_index: str | None = None
     # Env overrides for the isolated per-run host-home skill projection
     # (see hosts/skill_projection.py) — e.g. {"CODEX_HOME": "/path/to/.loop/worktrees/<run>/host-home/codex"}.
     host_home_env: dict[str, str] = Field(default_factory=dict)

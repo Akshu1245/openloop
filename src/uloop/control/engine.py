@@ -8,6 +8,13 @@ from pathlib import Path
 from typing import Any
 
 from uloop.config import LoopConfig, load_config
+from uloop.context.files import (
+    bump_uses,
+    compose_context_block,
+    load_context_files,
+    select_context_files,
+)
+from uloop.context.variables import ContextLedger
 from uloop.control.acceptance import (
     acceptance_totals,
     default_goal_criteria,
@@ -413,7 +420,27 @@ class LoopEngine:
             run.metadata["host_home_env"] = projection.env
             run.metadata["host_home_path"] = str(projection.path)
             run.metadata["host_home_skills"] = projection.skills_written
+        self._select_context(run)
         return transition(self.store, run, Phase.DESIGN_CLASSIFICATION)
+
+    def _select_context(self, run: RunRecord) -> None:
+        """Attach durable context files + the artifact-ledger index to the run.
+
+        Failure here is always soft: a missing or malformed context file must
+        never take down a run that would otherwise verify.
+        """
+        try:
+            files = load_context_files(self.cfg.project_root)
+            selected = select_context_files(files, goal=run.goal, paths=list(run.metadata.get("touched_files") or []))
+            run.metadata["context_files"] = [c.name for c in selected]
+            run.metadata["context_block"] = compose_context_block(selected, limit=5)
+            for item in selected[:5]:
+                bump_uses(item)
+            ledger = ContextLedger(self.cfg.project_root)
+            run.metadata["context_index"] = ledger.render_index()
+            run.metadata["context_variables"] = [v.name for v in ledger.list()]
+        except Exception as exc:  # noqa: BLE001
+            run.warnings.append(f"context_phase_soft_fail:{exc}")
 
     def _phase_design(self, run: RunRecord) -> RunRecord:
         if not self.cfg.design.enabled:
@@ -472,6 +499,10 @@ class LoopEngine:
             bounded_task=run.plan[2] if len(run.plan) > 2 else run.goal,
             success_criteria=run.acceptance or sync_acceptance_strings(run.goal_criteria),
             skills=list(run.metadata.get("skills") or []),
+            context_files=list(run.metadata.get("context_files") or []),
+            context_block=run.metadata.get("context_block") or None,
+            context_variables=list(run.metadata.get("context_variables") or []),
+            context_index=run.metadata.get("context_index") or None,
             host_home_env=dict(run.metadata.get("host_home_env") or {}),
             design_rules=["Follow DESIGN.md / .design-intelligence if present"],
             worktree_path=run.worktree,
@@ -903,12 +934,35 @@ class LoopEngine:
         run.warnings = list(dict.fromkeys(warnings))
         status = self._decide_terminal_status(run)
         run = terminate(self.store, run, status)
+        self._learn_context(run)
         append_runs_jsonl(
             self.cfg.project_root,
             {"event": "complete", "run_id": run.run_id, "status": status.value, "report": str(path)},
         )
         write_state_md(self.cfg.project_root, run, self.store.list_runs())
         return run
+
+    def _learn_context(self, run: RunRecord) -> None:
+        """Turn a verified run into small, journalled context edits.
+
+        Proposals are only generated for runs the verification plane passed
+        (see uloop.context.learn). Below L3 they are recorded for review by
+        `loop context learn` rather than applied, so self-improvement is never
+        an unsupervised rewrite of the project's own instructions.
+        """
+        try:
+            from uloop.context.learn import apply_edits, propose_edits
+
+            verified = bool(self._last_verification and self._last_verification.ok)
+            edits = propose_edits(self.cfg.project_root, run=run, verified=verified)
+            if not edits:
+                return
+            run.metadata["context_proposals"] = [e.to_dict() for e in edits]
+            if run.metadata.get("autonomy") == AutonomyLevel.L3.value:
+                run.metadata["context_applied"] = apply_edits(self.cfg.project_root, edits)
+            self.store.save_run(run)
+        except Exception as exc:  # noqa: BLE001
+            run.warnings.append(f"context_learn_soft_fail:{exc}")
 
     def resume(self, run_id: str, *, host_done: bool = False, max_steps: int | None = None) -> RunRecord:
         run = self.store.get_run(run_id)

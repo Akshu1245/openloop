@@ -51,6 +51,12 @@ def compile_prompt(task: HostTask) -> str:
         lines += ["", "## Skills to follow"]
         lines.extend(f"- {s}" for s in task.skills)
 
+    if task.context_block:
+        lines += ["", "## Project context (evidence-backed, local)", task.context_block.strip()]
+
+    if task.context_index:
+        lines += ["", "## Stored context variables", task.context_index.strip()]
+
     if task.design_rules:
         lines += ["", "## Design rules"]
         lines.extend(f"- {r}" for r in task.design_rules)

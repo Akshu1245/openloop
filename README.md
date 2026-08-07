@@ -115,6 +115,41 @@ Also included:
 
 See [docs/multi-agent-orchestration.md](docs/multi-agent-orchestration.md).
 
+## Context engineering
+
+Loop engineering decides *who drives*. Context engineering decides *what the agent is looking at*. Both are deterministic and local.
+
+**Context as a variable** — store the artifact once, hand the host a handle:
+
+```powershell
+python -m pytest -q > pytest.log
+loop context put pytest_log --file pytest.log
+loop context peek pytest_log --grep "^(FAILED|ERROR)" -C 3
+```
+
+The prompt receives `@ctx:pytest_log — 4182 lines / 214.6KB` plus a preview, not 214 KB of log. Caps: 4 MB per artifact (explicit truncation marker), 32 KB per peek, coldest-first eviction.
+
+**Durable context files** — what is true about *this* repo, ranked deterministically by confidence, scope and goal overlap:
+
+```powershell
+loop context add test-invocation --kind instruction --scope "tests/**" `
+  --confidence 0.9 --body "Run ``python -m pytest -q``. Bare pytest misses the src layout."
+loop context show --goal "fix the failing auth test"
+```
+
+**Self-improvement that can't launder a hallucination** — proposals come only from runs the verification plane passed, are single append-only bullets (≤400 chars, ≤3 per run), are journalled with run id + evidence, auto-apply only at L3, and are revertible:
+
+```powershell
+loop context learn                 # propose (read-only)
+loop context learn <run-id> --apply
+loop context journal
+loop context revert
+```
+
+No model call in the learning path — proposals are derived from the run record, so the same run always yields the same proposal.
+
+See [docs/context-engineering.md](docs/context-engineering.md).
+
 ## Design intelligence
 
 Integrates [VoltAgent/awesome-design-md](https://github.com/VoltAgent/awesome-design-md) as **pinned, untrusted reference data**:
@@ -140,7 +175,7 @@ loop import run.zip
 
 ## CLI surface
 
-`init` · `doctor` · `audit` · `install` · `start` · `status` · `inspect` · `verify` · `review` · `pause` · `resume` · `approve` · `reject` · `cancel` · `report` · `cost` · `agents` · `skills` · `tools` · `design` · `patterns` · `history` · `clean` · `export` · `import` · `import-inspect` · `orchestrate` · `team` · `jobs` · `research` · `seo` · `aeo` · `security`
+`init` · `doctor` · `audit` · `install` · `start` · `status` · `inspect` · `verify` · `review` · `pause` · `resume` · `approve` · `reject` · `cancel` · `report` · `cost` · `agents` · `skills` · `tools` · `design` · `patterns` · `history` · `clean` · `export` · `import` · `import-inspect` · `orchestrate` · `team` · `jobs` · `research` · `seo` · `aeo` · `security` · `context`
 
 ## Host compatibility
 
@@ -188,6 +223,7 @@ pytest -q --cov=uloop --cov-fail-under=70
 | [docs/architecture.md](docs/architecture.md) | Control / host / verify planes |
 | [docs/compatibility-matrix.md](docs/compatibility-matrix.md) | Host matrix |
 | [docs/multi-agent-orchestration.md](docs/multi-agent-orchestration.md) | Jobs, merge, research/SEO/AEO |
+| [docs/context-engineering.md](docs/context-engineering.md) | Context variables, durable context files, evidence-gated learning |
 
 ## License
 

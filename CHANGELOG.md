@@ -2,6 +2,19 @@
 
 All notable changes to this project are documented in this file.
 
+## 0.1.3 — 2026-08-07
+
+### Added (context engineering plane)
+
+Two abstractions, both deterministic, both host-native — no second model API bill.
+
+- **Context as a variable** (`uloop/context/variables.py`) — large artifacts (test logs, schema dumps, research output) are stored once in `.loop/context/vars/` and injected into prompts as `@ctx:name` **handles plus a one-line preview**, not as bytes. The host queries recursively with `loop context peek NAME --head/--tail/--lines A:B/--grep RE -C N`. Hard caps: 4 MB per artifact (truncated with an explicit marker, never silently), 32 KB per peek, coldest-first eviction via `loop context prune --budget-mb`. Names are validated against traversal and shell metacharacters.
+- **Durable context files** (`uloop/context/files.py`) — project-local Markdown notes with front matter (`kind`, `scope`, `confidence`, `evidence`, `uses`) under `.loop/context/`. Selection is deterministic (confidence + scope match + goal keyword overlap), so the same goal always compiles the same prompt. Injected as data under a header instructing the host to trust its own observation over a stale note, and screened for prompt-injection shapes before use.
+- **Evidence-gated self-improvement** (`uloop/context/learn.py`) — context edits are proposed **only from runs the deterministic verification plane passed**; a self-reported success produces zero proposals. Edits are append-only single bullets (≤400 chars, ≤3 per run), journalled to `.loop/context/JOURNAL.jsonl` with run id and evidence, auto-applied only at autonomy L3, and revertible with `loop context revert`. A repeated lesson raises confidence instead of duplicating a line. No model call happens anywhere in this path.
+- **`loop context` command group** — `ls`, `put`, `peek`, `rm`, `prune`, `add`, `show`, `learn`, `journal`, `revert`.
+- **Engine integration** — a context-selection phase before bounded execution and a learning phase during reporting, both **soft-fail**: a missing or malformed context file can never take down a run that would otherwise verify.
+- [docs/context-engineering.md](docs/context-engineering.md) and 48 unit tests covering caps, traversal, determinism, injection screening, the evidence gate, provenance, and revert.
+
 ## 0.1.2 — 2026-08-07
 
 ### Fixed (readiness honesty)

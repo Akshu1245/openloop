@@ -14,6 +14,14 @@ from rich.table import Table
 from uloop import __version__
 from uloop.agents import load_agent_registry
 from uloop.config import load_config, write_default_config
+from uloop.context.files import (
+    compose_context_block,
+    load_context_files,
+    select_context_files,
+    write_context_file,
+)
+from uloop.context.learn import apply_edits, propose_edits, read_journal, revert_last
+from uloop.context.variables import ContextLedger
 from uloop.control.engine import LoopEngine
 from uloop.control.reporting import write_report
 from uloop.hosts.registry import detect_all
@@ -37,10 +45,14 @@ design_app = typer.Typer(help="Design intelligence commands")
 patterns_app = typer.Typer(help="Pattern library")
 team_app = typer.Typer(help="Inspect editable specialized agent roles")
 jobs_app = typer.Typer(help="Inspect and control durable multi-agent jobs")
+context_app = typer.Typer(
+    help="Context engineering — addressable artifacts and durable, evidence-backed project context"
+)
 app.add_typer(design_app, name="design")
 app.add_typer(patterns_app, name="patterns")
 app.add_typer(team_app, name="team")
 app.add_typer(jobs_app, name="jobs")
+app.add_typer(context_app, name="context")
 
 console = Console()
 err_console = Console(stderr=True)
@@ -637,6 +649,267 @@ def skills_cmd(ctx: typer.Context, path: Path | None = typer.Option(None, "--pat
     if not skills:
         skills = load_skills(_pkg_root() / ".loop-defaults" / "skills-source")
     _emit([{"name": s.name, "path": str(s.path), "tools": s.tools} for s in skills], as_json=True)
+
+
+# --------------------------------------------------------------------------- #
+# Context engineering                                                         #
+# --------------------------------------------------------------------------- #
+# Two abstractions, both deterministic and host-native:
+#   * context as a variable — store an artifact once, address it as @ctx:name,
+#     and slice it on demand instead of pasting it into every prompt.
+#   * durable context files — project-local notes that improve only through
+#     small, journalled, evidence-backed edits.
+
+
+@context_app.command("ls")
+def context_ls(
+    ctx: typer.Context,
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """List stored context variables and durable context files."""
+    root = _root(path)
+    ledger = ContextLedger(root)
+    variables = ledger.list()
+    files = load_context_files(root)
+    payload = {
+        "variables": [v.to_dict() for v in variables],
+        "variables_total_bytes": ledger.total_bytes(),
+        "files": [
+            {
+                "name": f.name,
+                "kind": f.kind,
+                "confidence": round(f.confidence, 3),
+                "scope": f.scope,
+                "uses": f.uses,
+                "evidence": f.evidence,
+                "path": str(f.path),
+            }
+            for f in files
+        ],
+    }
+    if ctx.obj and ctx.obj.get("json"):
+        _emit(payload, as_json=True)
+        return
+    if variables:
+        table = Table(title="Context variables (@ctx:name)")
+        table.add_column("handle")
+        table.add_column("lines", justify="right")
+        table.add_column("size", justify="right")
+        table.add_column("source")
+        for var in variables:
+            table.add_row(var.handle, str(var.lines), f"{var.bytes}", var.source or "-")
+        console.print(table)
+    else:
+        console.print("[dim]No context variables stored.[/dim]")
+    if files:
+        table = Table(title="Durable context files")
+        table.add_column("name")
+        table.add_column("kind")
+        table.add_column("confidence", justify="right")
+        table.add_column("uses", justify="right")
+        for item in files:
+            table.add_row(item.name, item.kind, f"{item.confidence:.2f}", str(item.uses))
+        console.print(table)
+    else:
+        console.print("[dim]No durable context files yet — they accrue from verified runs.[/dim]")
+
+
+@context_app.command("put")
+def context_put(
+    ctx: typer.Context,
+    name: str = typer.Argument(..., help="Variable name (becomes @ctx:name)"),
+    file: Path | None = typer.Option(None, "--file", help="Read the value from this file"),
+    value: str | None = typer.Option(None, "--value", help="Inline value"),
+    tag: list[str] = typer.Option([], "--tag", help="Repeatable tag"),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """Store an artifact as an addressable context variable."""
+    root = _root(path)
+    ledger = ContextLedger(root)
+    try:
+        if file is not None:
+            var = ledger.capture_file(file, name=name, tags=list(tag))
+        elif value is not None:
+            var = ledger.put(name, value, source="inline", tags=list(tag))
+        else:
+            import sys
+
+            data = sys.stdin.read()
+            if not data:
+                err_console.print("[red]No value: pass --file, --value, or pipe on stdin.[/red]")
+                raise typer.Exit(2)
+            var = ledger.put(name, data, source="stdin", tags=list(tag))
+    except (OSError, ValueError) as exc:
+        err_console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(2) from exc
+    _emit(var.to_dict(), as_json=True)
+
+
+@context_app.command("peek")
+def context_peek(
+    ctx: typer.Context,
+    name: str = typer.Argument(...),
+    head: int | None = typer.Option(None, "--head", help="First N lines"),
+    tail: int | None = typer.Option(None, "--tail", help="Last N lines"),
+    lines: str | None = typer.Option(None, "--lines", help="Line range A:B"),
+    grep: str | None = typer.Option(None, "--grep", help="Regex; prints matching lines"),
+    context_lines: int = typer.Option(0, "--context", "-C", help="Lines of context around --grep hits"),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """Print a bounded slice of a context variable."""
+    root = _root(path)
+    ledger = ContextLedger(root)
+    span: tuple[int, int] | None = None
+    if lines:
+        try:
+            start, _, end = lines.partition(":")
+            span = (int(start), int(end or start))
+        except ValueError as exc:
+            err_console.print("[red]--lines expects A:B (e.g. 120:180)[/red]")
+            raise typer.Exit(2) from exc
+    try:
+        out = ledger.peek(name, head=head, tail=tail, lines=span, grep=grep, context_lines=context_lines)
+    except KeyError:
+        err_console.print(f"[red]Unknown context variable: {name}[/red]")
+        raise typer.Exit(2) from None
+    except ValueError as exc:
+        err_console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(2) from exc
+    console.print(out, highlight=False, markup=False)
+
+
+@context_app.command("rm")
+def context_rm(
+    ctx: typer.Context,
+    name: str = typer.Argument(...),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """Delete a context variable."""
+    removed = ContextLedger(_root(path)).delete(name)
+    _emit({"removed": removed, "name": name}, as_json=True)
+    raise typer.Exit(0 if removed else 1)
+
+
+@context_app.command("prune")
+def context_prune(
+    ctx: typer.Context,
+    budget_mb: float = typer.Option(64.0, "--budget-mb", help="Ledger byte budget"),
+    keep: int | None = typer.Option(None, "--keep", help="Keep only the N most recent"),
+    max_age_days: float | None = typer.Option(None, "--max-age-days"),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """Evict the coldest context variables until the ledger fits its budget."""
+    removed = ContextLedger(_root(path)).prune(
+        budget_bytes=int(budget_mb * 1024 * 1024), keep=keep, max_age_days=max_age_days
+    )
+    _emit({"removed": removed, "count": len(removed)}, as_json=True)
+
+
+@context_app.command("add")
+def context_add(
+    ctx: typer.Context,
+    name: str = typer.Argument(..., help="Context file name, e.g. test-invocation"),
+    body: str = typer.Option(..., "--body", help="The note itself"),
+    kind: str = typer.Option("note", "--kind", help="fact | instruction | note"),
+    scope: list[str] = typer.Option([], "--scope", help="Repeatable glob this note applies to"),
+    confidence: float = typer.Option(0.6, "--confidence", min=0.0, max=1.0),
+    evidence: list[str] = typer.Option([], "--evidence", help="Repeatable evidence reference"),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """Hand-author a durable context file."""
+    try:
+        item = write_context_file(
+            _root(path),
+            name,
+            body,
+            kind=kind,
+            scope=list(scope),
+            confidence=confidence,
+            evidence=list(evidence),
+        )
+    except ValueError as exc:
+        err_console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(2) from exc
+    _emit({"name": item.name, "path": str(item.path), "kind": item.kind}, as_json=True)
+
+
+@context_app.command("show")
+def context_show(
+    ctx: typer.Context,
+    goal: str | None = typer.Option(None, "--goal", help="Rank context as it would be for this goal"),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """Print the context block exactly as a prompt would receive it."""
+    root = _root(path)
+    files = load_context_files(root)
+    selected = select_context_files(files, goal=goal or "")
+    block = compose_context_block(selected, limit=5)
+    index = ContextLedger(root).render_index()
+    console.print(block or "[dim](no durable context files)[/dim]", highlight=False, markup=not block)
+    if index:
+        console.print("\n## Stored context variables\n", highlight=False)
+        console.print(index, highlight=False, markup=False)
+
+
+@context_app.command("learn")
+def context_learn(
+    ctx: typer.Context,
+    run_id: str | None = typer.Argument(None, help="Run to learn from (default: latest)"),
+    apply: bool = typer.Option(False, "--apply", help="Apply the proposals"),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip the confirmation prompt"),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """Propose small, evidence-backed context edits from a verified run.
+
+    Unverified runs yield nothing — a self-reported success is not evidence.
+    """
+    root = _root(path)
+    engine = LoopEngine.from_root(root)
+    run = engine.store.get_run(run_id) if run_id else (engine.store.list_runs(1) or [None])[0]
+    if run is None:
+        err_console.print("[red]No run found to learn from.[/red]")
+        raise typer.Exit(2)
+    edits = propose_edits(root, run=run)
+    payload = {"run_id": run.run_id, "proposals": [e.to_dict() for e in edits]}
+    if not edits:
+        payload["reason"] = "no verified evidence in this run"
+        _emit(payload, as_json=True)
+        return
+    if not apply:
+        _emit(payload, as_json=True)
+        console.print("[dim]Re-run with --apply to write these into .loop/context/.[/dim]")
+        return
+    non_interactive = bool(ctx.obj and ctx.obj.get("non_interactive"))
+    if not yes and not non_interactive:
+        for edit in edits:
+            console.print(f"[cyan]{edit.target}[/cyan] ← {edit.line}\n  [dim]{edit.evidence}[/dim]")
+        if not typer.confirm("Apply these context edits?", default=False):
+            raise typer.Exit(0)
+    payload["applied"] = apply_edits(root, edits)
+    _emit(payload, as_json=True)
+
+
+@context_app.command("journal")
+def context_journal(
+    ctx: typer.Context,
+    limit: int = typer.Option(20, "--limit"),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """Show the append-only provenance log for context edits."""
+    _emit(read_journal(_root(path), limit=limit), as_json=True)
+
+
+@context_app.command("revert")
+def context_revert(
+    ctx: typer.Context,
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """Undo the most recent learned context edit."""
+    record = revert_last(_root(path))
+    if record is None:
+        err_console.print("[yellow]Nothing to revert.[/yellow]")
+        raise typer.Exit(1)
+    _emit({"reverted": record}, as_json=True)
 
 
 @app.command("tools")
