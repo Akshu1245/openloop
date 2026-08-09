@@ -49,6 +49,12 @@ class JobRecord(BaseModel):
     required_checks: list[str] = Field(default_factory=list)
     priority: int = Field(default=50, ge=0, le=100)
     risk: str = "low"
+    # Maker-checker extension: checkers are first-class jobs that review a
+    # specific maker job. `job_kind` stays backward-compatible ("maker" by
+    # default) so existing graphs/tests see no change.
+    job_kind: str = "maker"  # maker | checker
+    checker_for: str | None = None  # maker job_id this checker reviews
+    checker_verdict: str | None = None  # None | approved | rejected
     status: JobStatus = JobStatus.PLANNED
     attempt_count: int = 0
     maximum_iterations: int = Field(default=3, ge=1, le=20)
@@ -120,6 +126,8 @@ class TaskGraph(BaseModel):
                 raise ValueError(f"job {job.job_id} has unknown dependencies: {sorted(missing)}")
             if job.job_id in job.dependencies:
                 raise ValueError(f"job {job.job_id} depends on itself")
+            if job.job_kind == "checker" and job.checker_for and job.checker_for not in ids:
+                raise ValueError(f"checker {job.job_id} references unknown maker {job.checker_for}")
         # Cycle detection (DFS with a recursion-stack set). The hardcoded
         # website-delivery graph built by LoopBrain is acyclic by
         # construction, so this is dormant today — but nothing upstream

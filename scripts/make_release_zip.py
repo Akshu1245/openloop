@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Build a clean, production-oriented release ZIP of Universal Loop.
+Build a clean, production-oriented release ZIP of OpenLoop.
 
 Uses an explicit denylist rather than "git ls-files" because this project
 is not guaranteed to be inside a git working tree when packaged (e.g. after
@@ -90,7 +90,7 @@ def _is_excluded(path: Path) -> bool:
         if top.startswith(prefix):
             return True
     for part in rel_parts[:-1] if path.is_file() else rel_parts:
-        if part in EXCLUDED_DIR_NAMES:
+        if part in EXCLUDED_DIR_NAMES or part.endswith(".egg-info"):
             return True
     name = path.name
     for glob in EXCLUDED_FILE_GLOBS:
@@ -160,7 +160,7 @@ def build_zip(output_path: Path) -> None:
 
 
 def main() -> int:
-    out = Path(sys.argv[1]) if len(sys.argv) > 1 else REPO_ROOT / "dist" / "universal-loop-release.zip"
+    out = Path(sys.argv[1]) if len(sys.argv) > 1 else REPO_ROOT / "dist" / "openloop-release.zip"
     build_zip(out)
     return 0
 

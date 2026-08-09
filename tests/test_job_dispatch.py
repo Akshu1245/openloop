@@ -57,7 +57,19 @@ def _finish_run(root: Path, run_id: str, rel_paths: list[str]) -> str:
         for rel in rel_paths:
             target = base / rel
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text("# generated\ncontent\n", encoding="utf-8")
+            target.write_text(
+                "# generated\ncontent\n",
+                encoding="utf-8",
+            )
+    # Declarations are session evidence, not product content. Keep them in the
+    # run note exactly where the discipline ledger reads real host handoffs.
+    note = root / ".loop" / "runs" / run_id / "HOST_NOTE.md"
+    note.parent.mkdir(parents=True, exist_ok=True)
+    note.write_text(
+        "ASSUMPTION: the brief's stated services are complete and authoritative.\n"
+        "AMBIGUITY: none\n",
+        encoding="utf-8",
+    )
     return engine.resume(run_id, host_done=True).status.value
 
 

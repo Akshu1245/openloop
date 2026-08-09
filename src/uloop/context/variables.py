@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -82,6 +83,16 @@ class ContextLedger:
         self.index_path = self.dir / "index.json"
 
     # ---------------------------------------------------------------- internals
+
+    @property
+    def budget_bytes(self) -> int:
+        raw = os.environ.get("ULOOP_CONTEXT_LEDGER_BYTES")
+        if raw:
+            try:
+                return max(int(raw), 64 * 1024)
+            except ValueError:
+                pass
+        return DEFAULT_LEDGER_BUDGET_BYTES
 
     def _ensure(self) -> None:
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -166,19 +177,105 @@ class ContextLedger:
         )
         index[name] = var
         self._write_index(index)
+        # Bounded by construction: the ledger evicts its coldest entries on every
+        # write, so an unattended L3 run can never grow it without limit.
+        self.prune(budget_bytes=self.budget_bytes, exclude=(name,))
         return var
 
     def capture_file(
         self, path: Path, *, name: str | None = None, tags: list[str] | None = None
     ) -> ContextVar:
-        """Store a file's contents as a variable, named after the file by default."""
+        """Store a file's contents as a variable, named after the file by default.
+
+        Images, PDFs, office docs, and video are handled as binary kinds —
+        raw bytes are kept, preview is a tag, and hosts with the right tool
+        read the blob directly while `prompt_file` hosts see handle + preview
+        (budget-safe). Text formats (md, txt, csv, json, etc.) are stored as `file`.
+        """
         path = Path(path)
-        text = path.read_text(encoding="utf-8", errors="replace")
+        ext = path.suffix.lower()
+        image_exts = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".ico", ".tiff", ".tif"}
+        video_exts = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v", ".3gp", ".flv", ".wmv", ".mpg", ".mpeg"}
+        pdf_exts = {".pdf"}
+        office_exts = {".docx", ".doc", ".ppt", ".pptx", ".xls", ".xlsx", ".odt", ".ods", ".odp", ".rtf"}
+        # md and plain text are intentionally *not* in binary set — they peek as text
+        binary_exts = image_exts | video_exts | pdf_exts | office_exts
+        # also treat any extension that fails utf-8 decode as binary
         var_name = name or _slug(path.name)
         try:
             source = str(path.resolve().relative_to(self.root))
         except ValueError:
             source = str(path.resolve())
+        if ext in binary_exts:
+            kind = "image" if ext in image_exts else "video" if ext in video_exts else "pdf" if ext in pdf_exts else "office"
+            data = path.read_bytes()
+            self._ensure()
+            blob = self._blob_path(var_name)
+            truncated = False
+            if len(data) > MAX_VALUE_BYTES:
+                data = data[:MAX_VALUE_BYTES]
+                truncated = True
+            tmp = blob.with_suffix(".blob.tmp")
+            tmp.write_bytes(data)
+            tmp.replace(blob)
+            index = self._read_index()
+            previous = index.get(var_name)
+            # md is text, so preview keeps handle; binary preview is a tag
+            label = ext.lstrip(".").upper()
+            preview = f"[{label} {path.name} — {len(data)} bytes — use `loop context peek {var_name}` or host tool]"
+            var = ContextVar(
+                name=var_name,
+                sha256=hashlib.sha256(data).hexdigest(),
+                bytes=len(data),
+                lines=1,
+                preview=preview,
+                source=source,
+                kind=kind,
+                truncated=truncated,
+                created_at=previous.created_at if previous else _now(),
+                updated_at=_now(),
+                reads=previous.reads if previous else 0,
+                tags=sorted(set(tags or [])),
+            )
+            index[var_name] = var
+            self._write_index(index)
+            self.prune(budget_bytes=self.budget_bytes, exclude=(var_name,))
+            return var
+        # text path: md, txt, csv, json, etc. — try utf-8, fallback to binary tag if decode fails
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            data = path.read_bytes()
+            self._ensure()
+            blob = self._blob_path(var_name)
+            truncated = False
+            if len(data) > MAX_VALUE_BYTES:
+                data = data[:MAX_VALUE_BYTES]
+                truncated = True
+            tmp = blob.with_suffix(".blob.tmp")
+            tmp.write_bytes(data)
+            tmp.replace(blob)
+            index = self._read_index()
+            previous = index.get(var_name)
+            preview = f"[binary {path.name} — {len(data)} bytes — use `loop context peek {var_name}`]"
+            var = ContextVar(
+                name=var_name,
+                sha256=hashlib.sha256(data).hexdigest(),
+                bytes=len(data),
+                lines=1,
+                preview=preview,
+                source=source,
+                kind="binary",
+                truncated=truncated,
+                created_at=previous.created_at if previous else _now(),
+                updated_at=_now(),
+                reads=previous.reads if previous else 0,
+                tags=sorted(set(tags or [])),
+            )
+            index[var_name] = var
+            self._write_index(index)
+            self.prune(budget_bytes=self.budget_bytes, exclude=(var_name,))
+            return var
         return self.put(var_name, text, source=source, kind="file", tags=tags)
 
     def delete(self, name: str) -> bool:
@@ -196,6 +293,7 @@ class ContextLedger:
         budget_bytes: int = DEFAULT_LEDGER_BUDGET_BYTES,
         keep: int | None = None,
         max_age_days: float | None = None,
+        exclude: tuple[str, ...] = (),
     ) -> list[str]:
         """Drop the coldest variables until the ledger fits its budget.
 
@@ -203,7 +301,7 @@ class ContextLedger:
         """
         index = self._read_index()
         removed: list[str] = []
-        ordered = sorted(index.values(), key=lambda v: v.updated_at)
+        ordered = [v for v in sorted(index.values(), key=lambda v: v.updated_at) if v.name not in exclude]
 
         if max_age_days is not None:
             cutoff = datetime.now(UTC).timestamp() - max_age_days * 86400
@@ -221,7 +319,9 @@ class ContextLedger:
                 self._blob_path(var.name).unlink(missing_ok=True)
                 removed.append(var.name)
 
-        total = sum(v.bytes for v in ordered)
+        total = sum(v.bytes for v in ordered) + sum(
+            index[n].bytes for n in exclude if n in index
+        )
         while ordered and total > budget_bytes:
             var = ordered.pop(0)
             total -= var.bytes
@@ -329,8 +429,9 @@ class ContextLedger:
         ]
         for var in vars_:
             origin = f" from `{var.source}`" if var.source else ""
+            kind_tag = f" [{var.kind}]" if var.kind not in {"file", "text"} else ""
             lines.append(
-                f"- `{var.handle}` — {var.lines} lines / {_human_bytes(var.bytes)}{origin}"
+                f"- `{var.handle}` — {var.lines} lines / {_human_bytes(var.bytes)}{kind_tag}{origin}"
                 + (" *(truncated)*" if var.truncated else "")
             )
             if var.preview:

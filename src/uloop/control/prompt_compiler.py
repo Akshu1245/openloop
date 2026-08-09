@@ -43,7 +43,7 @@ def compile_repair_prompt(
     # Prefer acceptance criteria marked failed in checks
     acc = (verification.checks or {}).get("acceptance") or {}
     lines = [
-        "# Universal Loop — Bounded Repair Prompt",
+        "# OpenLoop — Bounded Repair Prompt",
         "",
         f"**Run ID:** `{run.run_id}`",
         f"**Phase:** `{Phase.REPAIR_OR_ESCALATE.value}`",

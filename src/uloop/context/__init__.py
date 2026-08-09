@@ -12,6 +12,12 @@ Two abstractions, both host-native (no second model API bill):
   (:mod:`uloop.context.learn`).
 """
 
+from uloop.context.budget import (
+    BudgetReport,
+    enforce_prompt_budget,
+    estimate_tokens,
+    resolve_max_prompt_tokens,
+)
 from uloop.context.files import (
     ContextFile,
     compose_context_block,
@@ -24,16 +30,20 @@ from uloop.context.variables import HANDLE_RE, ContextLedger, ContextVar, parse_
 
 __all__ = [
     "HANDLE_RE",
+    "BudgetReport",
     "ContextEdit",
     "ContextFile",
     "ContextLedger",
     "ContextVar",
     "apply_edits",
     "compose_context_block",
+    "enforce_prompt_budget",
+    "estimate_tokens",
     "load_context_files",
     "parse_handles",
     "propose_edits",
     "read_journal",
+    "resolve_max_prompt_tokens",
     "select_context_files",
     "write_context_file",
 ]

@@ -149,6 +149,11 @@ class HostTask(BaseModel):
     # Env overrides for the isolated per-run host-home skill projection
     # (see hosts/skill_projection.py) — e.g. {"CODEX_HOME": "/path/to/.loop/worktrees/<run>/host-home/codex"}.
     host_home_env: dict[str, str] = Field(default_factory=dict)
+    # Knowledge Graph plane (uloop.graph): a pre-answered, evidence-tagged
+    # architectural briefing rendered into the prompt for *every* host, so a
+    # host without skill/tool support still receives the project graph.
+    graph_block: str | None = None
+    graph_source: str | None = None
     design_rules: list[str] = Field(default_factory=list)
     previous_failure: str | None = None
     required_evidence: list[str] = Field(default_factory=list)

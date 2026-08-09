@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from typer.testing import CliRunner
@@ -218,16 +218,17 @@ async def test_09_failed_native_fallback_used(tmp_path: Path):
 async def test_10_preflight_fail_native_readiness_false(tmp_path: Path):
     adapter = CodexAdapter(tmp_path)
     fake = AsyncMock()
-    fake.return_value.binary_available = True
-    fake.return_value.headless_command_available = True
-    fake.return_value.environment_valid = False
-    fake.return_value.authentication_valid = True
-    fake.return_value.native_execution_ready = False
-    fake.return_value.reason = "invalid_skills:3"
-    fake.return_value.recommended_action = "Run repair"
-    fake.return_value.binary = "C:/codex"
-    fake.return_value.version = "0.98.0"
-    fake.return_value.to_dict.return_value = {
+    report = MagicMock()
+    report.binary_available = True
+    report.headless_command_available = True
+    report.environment_valid = False
+    report.authentication_valid = True
+    report.native_execution_ready = False
+    report.reason = "invalid_skills:3"
+    report.recommended_action = "Run repair"
+    report.binary = "C:/codex"
+    report.version = "0.98.0"
+    report.to_dict.return_value = {
         "binary_available": True,
         "headless_command_available": True,
         "environment_valid": False,
@@ -237,6 +238,7 @@ async def test_10_preflight_fail_native_readiness_false(tmp_path: Path):
         "skill_summary": {"invalid": 3},
         "model_cache": {"ok": False},
     }
+    fake.return_value = report
     with patch("uloop.hosts.codex.diagnose_codex", fake):
         det = await adapter.detect()
         caps = await adapter.capabilities()

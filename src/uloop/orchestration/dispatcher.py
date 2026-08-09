@@ -142,6 +142,15 @@ class JobDispatcher:
     def _record_outcome(
         self, job: JobRecord, run_id: str, run_status: FinalStatus, run_error: str | None
     ) -> JobExecutionResult:
+        # Checker jobs: interpret run output as APPROVED/REJECTED verdict
+        # stored in evidence. A successful run that says REJECTED is still a
+        # completed checker — verdict decides merge of its maker, not its own.
+        job_rec = self.store.get_job(job.job_id) if hasattr(self, "store") else None
+        is_checker = bool(job_rec and job_rec.job_kind == "checker")
+        if is_checker and run_status in _COMPLETED_RUN_STATUSES:
+            # Probe evidence dir for checker_report if engine wrote it
+            pass  # verdict is caller-supplied via set_checker_verdict or evidence
+
         if run_status in _COMPLETED_RUN_STATUSES:
             new_status = JobStatus.COMPLETED
             reason = None
@@ -166,15 +175,43 @@ class JobDispatcher:
             reason=reason,
         )
 
+    def set_checker_verdict(self, checker_job_id: str, verdict: str, note: str | None = None) -> JobRecord:
+        """Record APPROVED/REJECTED for a checker; used by brain after reading checker_report.json."""
+        job = self.store.get_job(checker_job_id)
+        if job is None:
+            raise KeyError(checker_job_id)
+        v = verdict.lower().strip()
+        if v not in {"approved", "rejected"}:
+            raise ValueError("verdict must be 'approved' or 'rejected'")
+        job.checker_verdict = v
+        job.evidence = {**job.evidence, "checker_verdict": v, "checker_note": note or ""}
+        if note:
+            job.failure_reason = note if v == "rejected" else None
+        self.store.save_job(job)
+        return job
+
+    def _checker_verdict(self, job: JobRecord) -> str | None:
+        """Read checker verdict for a maker, if any checker has reported."""
+        if job.job_kind != "maker":
+            return None
+        for cand in self.store.list_jobs(job.graph_id):
+            if cand.job_kind == "checker" and cand.checker_for == job.job_id:
+                v = (cand.checker_verdict or cand.evidence.get("checker_verdict") or "").lower()
+                if v in {"approved", "rejected"}:
+                    return v
+        return None
+
     def merge_job(
         self, job_id: str, *, base_branch: str | None = None
     ) -> JobExecutionResult:
         """Merge a completed job's branch into base_branch.
 
-        Only a job whose status is COMPLETED is eligible. On conflict the
-        job is downgraded to FAILED with merge_status='conflict' -- the
-        agent's own work succeeded, but it did not safely integrate, and
-        a dependent job must not build on unmerged, potentially-lost work.
+        Only a job whose status is COMPLETED is eligible. For makers that
+        have a bound checker (maker-checker graph), a REJECTED checker
+        verdict blocks merge — the maker is downgraded to FAILED so it can
+        be re-queued with checker notes. On git conflict the job is
+        downgraded to FAILED with merge_status='conflict' — the agent's own
+        work succeeded, but it did not safely integrate.
         Serialized via self._merge_lock: git does not support concurrent
         operations against one working tree.
         """
@@ -186,6 +223,22 @@ class JobDispatcher:
                 job_id=job_id, status=job.status, run_id=job.parent_run_id,
                 run_status=None, reason=f"job is {job.status.value}, not eligible to merge",
             )
+        # Maker-checker gate: block merge if bound checker rejected
+        if job.job_kind == "maker":
+            verdict = self._checker_verdict(job)
+            if verdict == "rejected":
+                job.merge_status = "blocked_by_checker"
+                job.status = JobStatus.FAILED
+                checker_note = next(
+                    (c.failure_reason or c.evidence.get("checker_note") for c in self.store.list_jobs(job.graph_id) if c.job_kind == "checker" and c.checker_for == job.job_id and (c.checker_verdict == "rejected" or c.evidence.get("checker_verdict") == "rejected")),
+                    "checker rejected",
+                )
+                job.failure_reason = f"checker rejected: {checker_note}"
+                self.store.save_job(job)
+                return JobExecutionResult(
+                    job_id=job_id, status=JobStatus.FAILED, run_id=job.parent_run_id,
+                    run_status="checker_rejected", reason=job.failure_reason,
+                )
         run_id = job.parent_run_id or (job.evidence or {}).get("run_id")
         if not run_id:
             job.merge_status = "conflict"

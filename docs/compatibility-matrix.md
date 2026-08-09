@@ -14,6 +14,10 @@ Honesty policy: capabilities are **probed at runtime**. This document records th
 | `goose` | `goose` on PATH | native or prompt-file | Probed | Claimed | — | Claimed | |
 | `aider` | `aider` on PATH | native or prompt-file | Probed | No | — | — | |
 | `openhands` | `openhands`/`opendevin` | prompt-file default | Rarely | — | — | Claimed | Often server-based |
+| `agent_zero` | `a0` / Agent Zero aliases | prompt-file | No guessed contract | Runtime-owned | Claimed | Claimed | Conservative compatibility adapter |
+| `hermes` | `hermes` on PATH | prompt-file | No guessed contract | Claimed | Claimed | Claimed | Runtime evolves quickly; probe installed CLI |
+| `openclaw` | `openclaw` on PATH | prompt-file | No guessed contract | Runtime-owned | Claimed | — | Plugins remain an upstream trust boundary |
+| `voltagent` | `LOOP_VOLTAGENT_CMD` configured | subprocess | Yes when configured | App-owned | App-owned | Claimed | Explicit application runner; no fake universal CLI |
 | `krater` | Package mode | prompt-package | N/A | Import | — | — | No cookie scraping |
 | `acp` | Optional binary | prompt-file scaffold | No | — | — | — | ACP events scaffold |
 | `mcp` | Soft-available | prompt-package | No | — | — | Yes | Surface only |

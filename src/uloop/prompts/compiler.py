@@ -2,15 +2,33 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
+from uloop.context.budget import BudgetReport, enforce_prompt_budget
 from uloop.discipline.charter import render_charter, render_declaration_protocol
 from uloop.models import HostTask
 
 
-def compile_prompt(task: HostTask) -> str:
+def compile_prompt(task: HostTask, *, max_tokens: int | None = None) -> str:
+    """Compile the bounded prompt, then fit it to the token budget.
+
+    Every host funnels through here, so the budget is enforced once, centrally,
+    and cannot be bypassed by adding a new host adapter.
+    """
+    return compile_prompt_budgeted(task, max_tokens=max_tokens)[0]
+
+
+def compile_prompt_budgeted(
+    task: HostTask, *, max_tokens: int | None = None
+) -> tuple[str, BudgetReport]:
+    """Same as :func:`compile_prompt` but also returns the budget report."""
+    return enforce_prompt_budget(_render_prompt(task), max_tokens)
+
+
+def _render_prompt(task: HostTask) -> str:
     lines = [
-        "# Universal Loop — Bounded Execution Prompt",
+        "# OpenLoop — Bounded Execution Prompt",
         "",
         f"**Run ID:** `{task.run_id}`",
         f"**Phase:** `{task.phase.value}`",
@@ -57,6 +75,11 @@ def compile_prompt(task: HostTask) -> str:
 
     if task.context_index:
         lines += ["", "## Stored context variables", task.context_index.strip()]
+
+    if task.graph_block:
+        # Placed before design rules and after project facts: it is supplemental
+        # orientation, so it must sit inside the trimmable region of the budget.
+        lines += ["", task.graph_block.strip()]
 
     if task.design_rules:
         lines += ["", "## Design rules"]
@@ -113,10 +136,16 @@ def compile_prompt(task: HostTask) -> str:
     return "\n".join(lines)
 
 
-def write_next_prompt(run_dir: Path, task: HostTask) -> Path:
+def write_next_prompt(run_dir: Path, task: HostTask, *, max_tokens: int | None = None) -> Path:
     run_dir.mkdir(parents=True, exist_ok=True)
     path = run_dir / "NEXT_PROMPT.md"
-    path.write_text(compile_prompt(task), encoding="utf-8")
+    prompt, report = compile_prompt_budgeted(task, max_tokens=max_tokens)
+    path.write_text(prompt, encoding="utf-8")
+    # Evidence: what the host was *not* shown is as auditable as what it was.
+    (run_dir / "prompt_budget.json").write_text(
+        json.dumps({"phase": task.phase.value, **report.to_dict()}, indent=2),
+        encoding="utf-8",
+    )
     # also keep a history copy
     hist = run_dir / "prompts"
     hist.mkdir(exist_ok=True)

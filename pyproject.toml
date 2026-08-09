@@ -1,15 +1,15 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "universal-loop"
-version = "0.1.4"
-description = "Host-native Loop Engineering control plane for AI coding agents — no second API bill"
+version = "0.2.0"
+description = "OpenLoop: host-native control, verification and evolution plane for AI coding agents"
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
-authors = [{ name = "Universal Loop contributors" }]
+license = "MIT"
+authors = [{ name = "OpenLoop contributors" }]
 keywords = [
   "loop-engineering",
   "agents",
@@ -19,12 +19,15 @@ keywords = [
   "codex",
   "gemini",
   "verification",
+  "self-improving-agents",
+  "agent-evals",
+  "mcp",
+  "a2a",
 ]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Environment :: Console",
   "Intended Audience :: Developers",
-  "License :: OSI Approved :: MIT License",
   "Operating System :: OS Independent",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.11",

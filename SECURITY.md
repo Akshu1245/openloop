@@ -4,6 +4,7 @@
 
 | Version | Supported |
 |---------|-----------|
+| 0.2.x   | Yes       |
 | 0.1.x   | Yes       |
 
 ## Reporting a vulnerability
@@ -18,6 +19,12 @@ Do **not** file public issues for secrets exposure, RCE, path traversal in impor
 - Default mode is `host_native`: no second LLM API key is required or recommended.
 - Run export/import applies path-traversal and zip-bomb defenses and **best-effort** secret redaction. Pattern redaction is not a complete secret scanner.
 - `loop clean` will not delete worktrees with uncommitted user work or active runs unless `--force` is passed (active runs remain protected even with `--force`).
+- Third-party agent runtimes and plugins execute under their own trust models. Installing an
+  adapter does not make an upstream plugin safe; use separate OS/container boundaries for
+  mutually untrusted users.
+- Evolution candidates are data until explicitly promoted. Safety-clean status is not proof
+  of semantic safety; promotion also requires comparative benchmark evidence.
+- Core prompt/routing policy cannot self-activate through the v0.2 evolution plane.
 
 ## Supply chain
 

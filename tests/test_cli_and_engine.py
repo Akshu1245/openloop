@@ -266,3 +266,19 @@ def test_start_cli_non_interactive(tmp_project: Path):
     )
     assert r.exit_code in (0, 3, 4, 7)
     assert (tmp_project / ".loop" / "runs").exists()
+
+
+def test_version_flag_and_command_agree_with_metadata() -> None:
+    """`loop --version`, `loop version` and the package metadata must not drift."""
+    from importlib.metadata import version as dist_version
+
+    runner = CliRunner()
+    expected = dist_version("universal-loop")
+
+    flag = runner.invoke(app, ["--version"])
+    assert flag.exit_code == 0
+    assert flag.stdout.strip() == expected
+
+    cmd = runner.invoke(app, ["version"])
+    assert cmd.exit_code == 0
+    assert cmd.stdout.strip() == expected

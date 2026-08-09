@@ -7,7 +7,22 @@ from uloop.hosts.skill_projection import (
     build_isolated_host_home,
     cleanup_host_home,
 )
-from uloop.skills.loader import Skill
+from uloop.skills.loader import Skill, select_skills
+
+
+def test_skill_selection_prefers_metadata_match(tmp_path: Path) -> None:
+    deploy = Skill(
+        name="deployment",
+        path=tmp_path / "deploy.md",
+        body="# deploy",
+        tools=[],
+        description="Ship a web service safely",
+        tags=["deploy", "production"],
+        triggers=["release", "deployment"],
+    )
+    coding = Skill(name="coding", path=tmp_path / "coding.md", body="# coding", tools=[])
+    selected = select_skills([coding, deploy], "deploy this service for production", limit=1)
+    assert selected == [deploy]
 
 
 def _skill(name: str) -> Skill:

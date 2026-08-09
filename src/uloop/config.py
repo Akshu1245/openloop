@@ -55,6 +55,9 @@ class BudgetConfig(BaseModel):
     max_changed_lines: int = 5000
     max_usd_per_run: float | None = None  # only enforced when cost available
     no_progress_streak: int = 2
+    # Context cost is the real cost driver: bound the prompt, not just the loop.
+    max_prompt_tokens: int = 24000
+    context_ledger_mb: float = 64.0
 
 
 class HitlConfig(BaseModel):
@@ -91,6 +94,10 @@ class HostConfig(BaseModel):
             "goose",
             "aider",
             "openhands",
+            "agent_zero",
+            "hermes",
+            "openclaw",
+            "voltagent",
             "subprocess",
             "prompt_file",
         ]

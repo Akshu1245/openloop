@@ -2,6 +2,121 @@
 
 All notable changes to this project are documented in this file.
 
+## 0.2.0 — 2026-08-08
+
+### Added — governed evolution and runtime interoperability
+
+- `loop evolve`: durable candidate queue with verified-run provenance, security quarantine,
+  comparative benchmark gates, explicit promotion/rejection, and drift-safe rollback.
+- Verified runs automatically *stage* reusable context/skill candidates. They never silently
+  promote them, including at L3. Prompt/routing candidates cannot self-activate.
+- Metadata-first on-demand skill selection with `description`, `tags`, `triggers`, version,
+  author, license and `allowed_tools` support in `SKILL.md` front matter.
+- Conservative Agent Zero, Hermes and OpenClaw host adapters. A missing/unknown headless
+  contract falls back to a bounded prompt file rather than guessing an unsafe invocation.
+- Explicit VoltAgent workflow bridge via `LOOP_VOLTAGENT_CMD`.
+- All bundled specialist prompts now carry evidence-level, executable-handoff and governed
+  learning rules in addition to their role-specific operating procedures.
+- Runtime ecosystem and evolution architecture documentation plus regression tests.
+
+### Changed
+
+- Public branding is now **OpenLoop**. The Python distribution remains `universal-loop` in
+  0.2 for installation/backward compatibility; the `loop` command is unchanged.
+- Skill selection no longer injects the first N skills by directory order. Only relevant
+  skills are projected into the host context.
+
+## 0.1.9 — 2026-08-08
+
+### Added — Knowledge Graph plane
+
+- **`uloop.graph`** — a host-agnostic project knowledge graph. Reads
+  [graphify](https://github.com/Graphify-Labs/graphify) `graph.json` directly
+  when present, shells out to `graphify` when it is on `PATH`, and falls back to
+  a dependency-free lexical extractor (~16 languages) so the plane can never
+  hard-fail on a missing dependency.
+- **Delivered to every host, not per-assistant skill files.** The graph is
+  pre-answered against the bounded task and compiled into the prompt for all
+  15+ hosts in the registry — including hosts with no skill mechanism at all.
+- **Budgeted and sacrificial.** The briefing is capped at ~1,400 tokens and is
+  first in `TRIM_ORDER`, so orientation is trimmed before anything
+  correctness-bearing.
+- **Provenance end to end.** `EXTRACTED` versus `INFERRED` survives into the
+  host prompt, where inferred relations are marked `?` with an instruction to
+  verify. `loop graph status` always discloses the generator and precision.
+- **`loop graph`** — `build`, `status`, `query`, `explain`, `path`, `brief`,
+  `skill`; all with `--json`.
+- **One host-neutral skill** replaces the N-assistants-N-markdown-files model;
+  a test asserts no assistant is named in the skill body.
+- `docs/knowledge-graph.md`, and 15 tests in `tests/test_graph_plane.py`.
+
+### Note
+
+A missing, stale or malformed graph degrades the prompt and never fails a run.
+The graph never verifies anything: tests and deterministic checks still decide.
+
+## 0.1.8 — 2026-08-07
+
+### Changed (open-source readiness)
+
+No behaviour changes to the loop itself. This release makes the repository
+honest and navigable for outside contributors.
+
+- **Restricted-environment test guard** — `tests/conftest.py` now converts the
+  one unrunnable condition (a `git` subprocess denied by a sandbox or locked
+  down CI image) into an explicit skip with a reason. Any other `git` failure
+  still fails loudly. A sandboxed run reports `360 passed, 90 skipped` instead
+  of 90 misleading errors.
+- **Repo root cleaned** — the eleven historical build reports moved to
+  `docs/history/`, with an index stating plainly that they are frozen
+  snapshots, not current status.
+- **`docs/status.md`** — single source of truth for what is verified today, the
+  commands to re-verify it, honest capability boundaries (cooperative stop,
+  best-effort redaction, fail-open bridge), and what is deliberately not
+  planned.
+- **Contributor path** — Contributor Covenant 2.1 code of conduct, a
+  `CONTRIBUTING.md` with POSIX and Windows setup plus a real PR checklist, and
+  `PUBLISH.md` replaced by `RELEASING.md` with a pre-flight that matches CI
+  (the old file still advertised 0.1.1).
+- **One version number** — `uloop.__version__` now reads the installed
+  distribution metadata instead of a hand-maintained literal that had drifted to
+  `0.1.1` six releases behind. Added `loop --version` / `-V` alongside the
+  existing `loop version`, and a test that fails if either drifts from
+  `pyproject.toml`.
+- **Lint parity** — `ruff check .` (was `src tests`) in CI and `make lint`, so
+  `scripts/` is covered; two `EXE001` shebang findings fixed. Added
+  `make check` and `make build`.
+
+## 0.1.7 — 2026-08-07
+
+### Added (native control-room bridge)
+
+The dashboard could already display a run; nothing in the CLI reported one. Closed with a stdlib-only bridge wired into the engine's phase loop.
+
+- **`uloop/control/bridge.py`** — `DashboardBridge` posts `run.start`, `phase.start`/`phase.end`, `budget`, `gate`, `approval.request`, `log`, `heartbeat` and `run.end` to `/api/public/loop/events`, and drains operator directives from `/api/public/loop/poll`.
+- **Wired into `run_until_pause`** — commands are honoured at phase boundaries, then the phase is announced, run, and reported with its real outcome. A phase that yielded (waiting on a host or an approval) is logged as waiting, never as passed.
+- **Real numbers, one source** — prompt tokens come from `prompt_budget.json`, so the dashboard shows what the budget enforcer measured. Verification checks and discipline gates are mirrored as `gate` events.
+- **Fail-open** — every network path is wrapped, failures are counted, and the bridge disables itself after 3 consecutive failures. An unreachable, slow or hostile control room cannot change a run's outcome; the worst it can do is stop one.
+- **Honest stop** — cooperative, delivered at the next phase boundary, recorded as `operator_stop` in `.loop/runs.jsonl` with terminal status `cancelled`. A latched global emergency stop is honoured with no per-run command queued.
+- **Minimal payloads** — no diffs, prompts, file contents or environment leave the machine; goal text is truncated.
+- **CLI** — `loop start --dashboard/--dashboard-token` (plus `ULOOP_DASHBOARD_URL`/`ULOOP_DASHBOARD_TOKEN`), `loop start --allow <glob>` to declare write scope for the surgical gate, and `loop dashboard ping` to verify reachability before betting a run on it.
+- [docs/control-room-bridge.md](docs/control-room-bridge.md) and 13 tests driving a real HTTP server (auth header, truncation, junk bodies, HTTP 500, unknown commands, self-disable).
+
+## 0.1.6 — 2026-08-07
+
+### Added (prompt token budget)
+
+The loop bounded iterations, repairs, files, lines, wall-clock and dollars — but never the prompt itself, which is what actually drives cost. Closed deterministically, with no model call.
+
+- **`uloop/context/budget.py`** — `estimate_tokens` (offline, errs high) and `enforce_prompt_budget`, which shrinks then drops supplemental sections in a fixed, auditable order until the prompt fits.
+- **Invariants are never trimmed** — goal summary, bounded task, exact success criteria, allowed/prohibited files, required evidence, stop condition and return protocol. A budget that could erase those would trade cost for correctness.
+- **No silent truncation** — a visible marker is left in the prompt at every trim, and `write_next_prompt` emits `.loop/evidence/<run-id>/prompt_budget.json` with tokens before/after and one record per trim. Hard truncation is a last-resort backstop and is flagged as such.
+- **Enforced centrally** in `compile_prompt`, which every host adapter funnels through, so a new host cannot bypass the budget.
+- **Ledger auto-eviction** — `ContextLedger.put` prunes coldest-first on every write (never evicting the variable just written), so an unattended L3 run cannot grow `.loop/context/vars/` without bound.
+- **Config + env** — `budget.max_prompt_tokens` (24 000) / `ULOOP_MAX_PROMPT_TOKENS`, `budget.context_ledger_mb` (64) / `ULOOP_CONTEXT_LEDGER_BYTES`, with a 1 200-token floor.
+- **`loop context budget`** — prints the ceiling, what the handle index costs, ledger usage, and `inline_tokens_avoided`.
+- [docs/prompt-budget.md](docs/prompt-budget.md) and 7 unit tests (estimator, env/floor resolution, invariant survival, visible markers, evidence file, eviction).
+
 ## 0.1.4 — 2026-08-07
 
 ### Added (discipline plane)

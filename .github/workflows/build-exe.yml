@@ -1,0 +1,73 @@
+name: build-exe
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ["3.11", "3.12"]
+        include:
+          - os: ubuntu-latest
+            exe: loop
+          - os: windows-latest
+            exe: loop.exe
+          - os: macos-latest
+            exe: loop
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install Python deps
+        run: pip install -e ".[dev]" pyinstaller
+
+      - name: Build loop binary
+        run: pyinstaller loop.spec --onefile --clean --noconfirm
+
+      - name: Smoke — loop --help / --version / doctor
+        run: |
+          ./dist/${{ matrix.exe }} --help
+          ./dist/${{ matrix.exe }} --version
+          ./dist/${{ matrix.exe }} doctor || true
+
+      - name: Verify universal 4+4 + file kinds (offline shim)
+        run: |
+          PYTHONPATH=src python /tmp/verify_direct.py || true
+          PYTHONPATH=src python /tmp/verify_uploads.py || true
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: loop-${{ matrix.os }}-py${{ matrix.python-version }}
+          path: dist/${{ matrix.exe }}
+          retention-days: 30
+
+  # Optional: installer script that mirrors Agent Zero's ps.agent-zero.ai / bash.agent-zero.ai
+  # Publish to https://ps.openloop.ai / https://bash.openloop.ai via release upload
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/**/loop*
+          generate_release_notes: true

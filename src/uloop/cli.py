@@ -1,4 +1,4 @@
-"""Universal Loop CLI — `loop` entry point."""
+"""OpenLoop CLI — `loop` entry point."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from rich.table import Table
 from uloop import __version__
 from uloop.agents import load_agent_registry
 from uloop.config import load_config, write_default_config
+from uloop.context.budget import estimate_tokens, resolve_max_prompt_tokens
 from uloop.context.files import (
     compose_context_block,
     load_context_files,
@@ -24,6 +25,7 @@ from uloop.context.learn import apply_edits, propose_edits, read_journal, revert
 from uloop.context.variables import ContextLedger
 from uloop.control.engine import LoopEngine
 from uloop.control.reporting import write_report
+from uloop.evolution.engine import EvolutionEngine, EvolutionError
 from uloop.hosts.registry import detect_all
 from uloop.integrations import integration_catalog
 from uloop.krater.workspace import export_krater_package, import_krater_result
@@ -37,7 +39,7 @@ from uloop.tools import get_registry
 
 app = typer.Typer(
     name="loop",
-    help="Universal Loop Engineering CLI — host-native control plane for AI coding agents.",
+    help="OpenLoop — host-native control, verification and evolution plane for AI coding agents.",
     no_args_is_help=True,
     add_completion=False,
 )
@@ -48,11 +50,19 @@ jobs_app = typer.Typer(help="Inspect and control durable multi-agent jobs")
 context_app = typer.Typer(
     help="Context engineering — addressable artifacts and durable, evidence-backed project context"
 )
+graph_app = typer.Typer(
+    help="Knowledge graph plane — map the project once, query it from any agent host"
+)
+evolve_app = typer.Typer(
+    help="Evolution plane — stage, benchmark, promote, reject, and roll back learned behavior"
+)
 app.add_typer(design_app, name="design")
 app.add_typer(patterns_app, name="patterns")
 app.add_typer(team_app, name="team")
 app.add_typer(jobs_app, name="jobs")
 app.add_typer(context_app, name="context")
+app.add_typer(graph_app, name="graph")
+app.add_typer(evolve_app, name="evolve")
 
 console = Console()
 err_console = Console(stderr=True)
@@ -92,6 +102,12 @@ def _pkg_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+def _version_callback(value: bool) -> None:
+    if value:
+        console.print(__version__)
+        raise typer.Exit()
+
+
 @app.callback()
 def main(
     ctx: typer.Context,
@@ -99,6 +115,14 @@ def main(
     quiet: bool = typer.Option(False, "--quiet", "-q"),
     as_json: bool = typer.Option(False, "--json"),
     non_interactive: bool = typer.Option(False, "--non-interactive"),
+    _version: bool = typer.Option(
+        False,
+        "--version",
+        "-V",
+        callback=_version_callback,
+        is_eager=True,
+        help="Print the installed version and exit.",
+    ),
 ) -> None:
     ctx.ensure_object(dict)
     ctx.obj.update(
@@ -139,7 +163,9 @@ def init_cmd(
             shutil.copytree(src, dest)
         else:
             dest.mkdir(parents=True, exist_ok=True)
-    (root / ".loop" / "STATE.md").write_text("# Universal Loop STATE\n\n- initialized\n", encoding="utf-8")
+    (root / ".loop" / "STATE.md").write_text(
+        "# OpenLoop STATE\n\n- initialized\n", encoding="utf-8"
+    )
     _emit(
         {"ok": True, "root": str(root), "config": str(root / ".loop" / "config.yaml")},
         as_json=ctx.obj["json"],
@@ -159,7 +185,7 @@ def _ensure_loop_gitignore(root: Path) -> None:
     if not missing:
         return
     prefix = "" if not existing or existing.endswith("\n") else "\n"
-    block = prefix + "# Universal Loop runtime (auto-managed)\n" + "\n".join(missing) + "\n"
+    block = prefix + "# OpenLoop runtime (auto-managed)\n" + "\n".join(missing) + "\n"
     with gitignore.open("a", encoding="utf-8") as fh:
         fh.write(block)
 
@@ -226,9 +252,7 @@ def _print_gemini_doctor(report: Any, *, as_json: bool) -> None:
 def doctor_cmd(
     ctx: typer.Context,
     path: Path | None = typer.Option(None, "--path"),
-    host: str | None = typer.Option(
-        None, "--host", help="Host-specific diagnosis (codex|gemini)"
-    ),
+    host: str | None = typer.Option(None, "--host", help="Host-specific diagnosis (codex|gemini)"),
     repair: bool = typer.Option(
         False, "--repair", help="Safely repair host env (skills + model cache) with backups"
     ),
@@ -348,6 +372,21 @@ def start_cmd(
         "--no-wait",
         help="Return immediately with waiting_for_host for prompt-file hosts (does not pretend host completed)",
     ),
+    allow: list[str] = typer.Option(
+        [], "--allow", help="Glob the run may write (repeatable); enforced by the surgical gate"
+    ),
+    dashboard: str | None = typer.Option(
+        None,
+        "--dashboard",
+        help="Control-room base URL; streams phases/budgets and honours emergency stop",
+        envvar="ULOOP_DASHBOARD_URL",
+    ),
+    dashboard_token: str | None = typer.Option(
+        None,
+        "--dashboard-token",
+        help="Bearer token for the control room",
+        envvar="ULOOP_DASHBOARD_TOKEN",
+    ),
 ) -> None:
     """Start a loop run."""
     root = _root(path)
@@ -356,7 +395,11 @@ def start_cmd(
     if not goal and pattern:
         pdir = _pkg_root() / ".loop-defaults" / "patterns" / pattern
         goal_file = pdir / "goal.txt"
-        goal = goal_file.read_text(encoding="utf-8").strip() if goal_file.exists() else f"Run pattern {pattern}"
+        goal = (
+            goal_file.read_text(encoding="utf-8").strip()
+            if goal_file.exists()
+            else f"Run pattern {pattern}"
+        )
     if not goal:
         err_console.print("Error: --goal or --pattern required")
         raise typer.Exit(2)
@@ -374,15 +417,21 @@ def start_cmd(
         for i in range(count):
             engine = LoopEngine.from_root(root)
             run = engine.start(
-                f"{goal} (candidate {i+1}/{count})",
+                f"{goal} (candidate {i + 1}/{count})",
                 host=host,
                 strategy=strat,
                 pattern=pattern,
                 autonomy=auto,
                 wait_for_host=not no_wait and not ctx.obj["non_interactive"],
+                allowed_files=list(allow),
+                dashboard=dashboard,
+                dashboard_token=dashboard_token,
             )
             runs.append(run.run_id)
-        _emit({"candidates": runs, "note": "No auto-merge; approve explicitly"}, as_json=ctx.obj["json"])
+        _emit(
+            {"candidates": runs, "note": "No auto-merge; approve explicitly"},
+            as_json=ctx.obj["json"],
+        )
         raise typer.Exit(0)
 
     engine = LoopEngine.from_root(root)
@@ -395,6 +444,9 @@ def start_cmd(
         pattern=pattern,
         autonomy=auto,
         wait_for_host=wait,
+        allowed_files=list(allow),
+        dashboard=dashboard,
+        dashboard_token=dashboard_token,
     )
     payload = {
         "run_id": run.run_id,
@@ -427,7 +479,15 @@ def status_cmd(
         _emit(json.loads(run.model_dump_json()), as_json=ctx.obj["json"] or True)
     else:
         runs = engine.store.list_runs(20)
-        data = [{"run_id": r.run_id, "status": r.status.value, "phase": r.phase.value, "goal": r.goal[:80]} for r in runs]
+        data = [
+            {
+                "run_id": r.run_id,
+                "status": r.status.value,
+                "phase": r.phase.value,
+                "goal": r.goal[:80],
+            }
+            for r in runs
+        ]
         _emit(data, as_json=ctx.obj["json"] or True)
 
 
@@ -469,11 +529,16 @@ def review_cmd(
     run = engine.store.get_run(run_id)
     if not run:
         raise typer.Exit(2)
-    _emit({"critic": run.metadata.get("critic"), "verification": run.metadata.get("verification")}, as_json=True)
+    _emit(
+        {"critic": run.metadata.get("critic"), "verification": run.metadata.get("verification")},
+        as_json=True,
+    )
 
 
 @app.command("pause")
-def pause_cmd(run_id: str = typer.Argument(...), path: Path | None = typer.Option(None, "--path")) -> None:
+def pause_cmd(
+    run_id: str = typer.Argument(...), path: Path | None = typer.Option(None, "--path")
+) -> None:
     engine = LoopEngine.from_root(_root(path))
     run = engine.pause(run_id)
     console.print(run.status.value)
@@ -497,7 +562,9 @@ def resume_cmd(
 
 
 @app.command("approve")
-def approve_cmd(run_id: str = typer.Argument(...), path: Path | None = typer.Option(None, "--path")) -> None:
+def approve_cmd(
+    run_id: str = typer.Argument(...), path: Path | None = typer.Option(None, "--path")
+) -> None:
     engine = LoopEngine.from_root(_root(path))
     run = engine.approve(run_id)
     console.print(run.status.value)
@@ -505,7 +572,9 @@ def approve_cmd(run_id: str = typer.Argument(...), path: Path | None = typer.Opt
 
 
 @app.command("reject")
-def reject_cmd(run_id: str = typer.Argument(...), path: Path | None = typer.Option(None, "--path")) -> None:
+def reject_cmd(
+    run_id: str = typer.Argument(...), path: Path | None = typer.Option(None, "--path")
+) -> None:
     engine = LoopEngine.from_root(_root(path))
     run = engine.reject(run_id)
     console.print(run.status.value)
@@ -513,7 +582,9 @@ def reject_cmd(run_id: str = typer.Argument(...), path: Path | None = typer.Opti
 
 
 @app.command("cancel")
-def cancel_cmd(run_id: str = typer.Argument(...), path: Path | None = typer.Option(None, "--path")) -> None:
+def cancel_cmd(
+    run_id: str = typer.Argument(...), path: Path | None = typer.Option(None, "--path")
+) -> None:
     engine = LoopEngine.from_root(_root(path))
     run = engine.cancel(run_id)
     console.print(run.status.value)
@@ -648,7 +719,199 @@ def skills_cmd(ctx: typer.Context, path: Path | None = typer.Option(None, "--pat
     skills = load_skills(root / ".loop" / "skills-source")
     if not skills:
         skills = load_skills(_pkg_root() / ".loop-defaults" / "skills-source")
-    _emit([{"name": s.name, "path": str(s.path), "tools": s.tools} for s in skills], as_json=True)
+    _emit(
+        [
+            {
+                "name": s.name,
+                "description": s.description,
+                "version": s.version,
+                "author": s.author,
+                "license": s.license,
+                "tags": s.tags,
+                "triggers": s.triggers,
+                "path": str(s.path),
+                "tools": s.allowed_tools,
+            }
+            for s in skills
+        ],
+        as_json=True,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Evolution plane                                                             #
+# --------------------------------------------------------------------------- #
+
+
+def _evolution_payload(candidate: Any) -> dict[str, Any]:
+    data = candidate.model_dump(mode="json")
+    evaluation = candidate.evaluation
+    data["benchmark_gate_passed"] = candidate.benchmark_gate_passed
+    if evaluation is not None:
+        data["baseline_rate"] = round(evaluation.baseline_rate, 4)
+        data["candidate_rate"] = round(evaluation.candidate_rate, 4)
+    return data
+
+
+@evolve_app.command("status")
+def evolve_status(
+    ctx: typer.Context,
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """Show the evolution queue and promotion policy."""
+    _emit(EvolutionEngine(_root(path)).summary(), as_json=True)
+
+
+@evolve_app.command("list")
+def evolve_list(
+    ctx: typer.Context,
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """List evolution candidates, newest first."""
+    engine = EvolutionEngine(_root(path))
+    _emit([_evolution_payload(item) for item in engine.list()], as_json=True)
+
+
+@evolve_app.command("show")
+def evolve_show(
+    ctx: typer.Context,
+    candidate_id: str = typer.Argument(...),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """Inspect one candidate including provenance, safety, and benchmark state."""
+    try:
+        candidate = EvolutionEngine(_root(path)).get(candidate_id)
+    except EvolutionError as exc:
+        err_console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(2) from exc
+    _emit(_evolution_payload(candidate), as_json=True)
+
+
+@evolve_app.command("propose")
+def evolve_propose(
+    ctx: typer.Context,
+    run_id: str | None = typer.Argument(None, help="Verified run (default: latest)"),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """Derive candidates from deterministic evidence in a verified run."""
+    root = _root(path)
+    loop = LoopEngine.from_root(root)
+    run = loop.store.get_run(run_id) if run_id else (loop.store.list_runs(1) or [None])[0]
+    if run is None:
+        err_console.print("[red]No run found.[/red]")
+        raise typer.Exit(2)
+    candidates = EvolutionEngine(root).propose_from_run(run)
+    payload = {
+        "run_id": run.run_id,
+        "candidates": [_evolution_payload(item) for item in candidates],
+    }
+    if not candidates:
+        payload["reason"] = "run is not deterministically verified or contains no reusable evidence"
+    _emit(payload, as_json=True)
+
+
+@evolve_app.command("stage-skill")
+def evolve_stage_skill(
+    ctx: typer.Context,
+    file: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """Stage an operator-provided SKILL.md; staging never activates it."""
+    try:
+        candidate = EvolutionEngine(_root(path)).stage_skill(file)
+    except EvolutionError as exc:
+        err_console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(2) from exc
+    _emit(_evolution_payload(candidate), as_json=True)
+
+
+@evolve_app.command("evaluate")
+def evolve_evaluate(
+    ctx: typer.Context,
+    candidate_id: str = typer.Argument(...),
+    baseline_passed: int = typer.Option(..., "--baseline-passed", min=0),
+    baseline_total: int = typer.Option(..., "--baseline-total", min=1),
+    candidate_passed: int = typer.Option(..., "--candidate-passed", min=0),
+    candidate_total: int = typer.Option(..., "--candidate-total", min=1),
+    regressions: int = typer.Option(0, "--regressions", min=0),
+    evidence: list[str] = typer.Option([], "--evidence", help="Repeatable benchmark evidence path"),
+    notes: str = typer.Option("", "--notes"),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """Attach comparative benchmark evidence to a candidate."""
+    try:
+        candidate = EvolutionEngine(_root(path)).record_evaluation(
+            candidate_id,
+            baseline_passed=baseline_passed,
+            baseline_total=baseline_total,
+            candidate_passed=candidate_passed,
+            candidate_total=candidate_total,
+            regressions=regressions,
+            evidence=list(evidence),
+            notes=notes,
+        )
+    except (EvolutionError, ValueError) as exc:
+        err_console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(2) from exc
+    _emit(_evolution_payload(candidate), as_json=True)
+
+
+@evolve_app.command("promote")
+def evolve_promote(
+    ctx: typer.Context,
+    candidate_id: str = typer.Argument(...),
+    yes: bool = typer.Option(False, "--yes", "-y"),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """Activate a safety-clean candidate that beat its baseline."""
+    non_interactive = bool(ctx.obj and ctx.obj.get("non_interactive"))
+    if not yes and not non_interactive and not typer.confirm(
+        f"Promote {candidate_id} into active project behavior?", default=False
+    ):
+        raise typer.Exit(0)
+    try:
+        candidate = EvolutionEngine(_root(path)).promote(candidate_id)
+    except EvolutionError as exc:
+        err_console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(3) from exc
+    _emit(_evolution_payload(candidate), as_json=True)
+
+
+@evolve_app.command("reject")
+def evolve_reject(
+    ctx: typer.Context,
+    candidate_id: str = typer.Argument(...),
+    reason: str = typer.Option("", "--reason"),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """Reject a candidate without deleting its provenance."""
+    try:
+        candidate = EvolutionEngine(_root(path)).reject(candidate_id, reason=reason)
+    except EvolutionError as exc:
+        err_console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(2) from exc
+    _emit(_evolution_payload(candidate), as_json=True)
+
+
+@evolve_app.command("rollback")
+def evolve_rollback(
+    ctx: typer.Context,
+    candidate_id: str = typer.Argument(...),
+    yes: bool = typer.Option(False, "--yes", "-y"),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """Restore the exact artifact that existed before candidate promotion."""
+    non_interactive = bool(ctx.obj and ctx.obj.get("non_interactive"))
+    if not yes and not non_interactive and not typer.confirm(
+        f"Roll back {candidate_id}?", default=False
+    ):
+        raise typer.Exit(0)
+    try:
+        candidate = EvolutionEngine(_root(path)).rollback(candidate_id)
+    except EvolutionError as exc:
+        err_console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(3) from exc
+    _emit(_evolution_payload(candidate), as_json=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -753,7 +1016,9 @@ def context_peek(
     tail: int | None = typer.Option(None, "--tail", help="Last N lines"),
     lines: str | None = typer.Option(None, "--lines", help="Line range A:B"),
     grep: str | None = typer.Option(None, "--grep", help="Regex; prints matching lines"),
-    context_lines: int = typer.Option(0, "--context", "-C", help="Lines of context around --grep hits"),
+    context_lines: int = typer.Option(
+        0, "--context", "-C", help="Lines of context around --grep hits"
+    ),
     path: Path | None = typer.Option(None, "--path"),
 ) -> None:
     """Print a bounded slice of a context variable."""
@@ -768,7 +1033,9 @@ def context_peek(
             err_console.print("[red]--lines expects A:B (e.g. 120:180)[/red]")
             raise typer.Exit(2) from exc
     try:
-        out = ledger.peek(name, head=head, tail=tail, lines=span, grep=grep, context_lines=context_lines)
+        out = ledger.peek(
+            name, head=head, tail=tail, lines=span, grep=grep, context_lines=context_lines
+        )
     except KeyError:
         err_console.print(f"[red]Unknown context variable: {name}[/red]")
         raise typer.Exit(2) from None
@@ -805,6 +1072,35 @@ def context_prune(
     _emit({"removed": removed, "count": len(removed)}, as_json=True)
 
 
+@context_app.command("budget")
+def context_budget(
+    ctx: typer.Context,
+    max_tokens: int | None = typer.Option(
+        None, "--max-tokens", help="Override the prompt token ceiling"
+    ),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """Show the context cost envelope: prompt token ceiling and ledger usage."""
+    root = _root(path)
+    ledger = ContextLedger(root)
+    vars_ = ledger.list()
+    limit = resolve_max_prompt_tokens(max_tokens)
+    index_tokens = estimate_tokens(ledger.render_index())
+    _emit(
+        {
+            "max_prompt_tokens": limit,
+            "context_index_tokens": index_tokens,
+            "index_share_pct": round(100 * index_tokens / limit, 2) if limit else 0.0,
+            "ledger_vars": len(vars_),
+            "ledger_bytes": ledger.total_bytes(),
+            "ledger_budget_bytes": ledger.budget_bytes,
+            # What inlining every artifact would have cost the window instead.
+            "inline_tokens_avoided": sum(max(v.bytes // 4, 1) for v in vars_),
+        },
+        as_json=True,
+    )
+
+
 @context_app.command("add")
 def context_add(
     ctx: typer.Context,
@@ -836,7 +1132,9 @@ def context_add(
 @context_app.command("show")
 def context_show(
     ctx: typer.Context,
-    goal: str | None = typer.Option(None, "--goal", help="Rank context as it would be for this goal"),
+    goal: str | None = typer.Option(
+        None, "--goal", help="Rank context as it would be for this goal"
+    ),
     path: Path | None = typer.Option(None, "--path"),
 ) -> None:
     """Print the context block exactly as a prompt would receive it."""
@@ -845,7 +1143,9 @@ def context_show(
     selected = select_context_files(files, goal=goal or "")
     block = compose_context_block(selected, limit=5)
     index = ContextLedger(root).render_index()
-    console.print(block or "[dim](no durable context files)[/dim]", highlight=False, markup=not block)
+    console.print(
+        block or "[dim](no durable context files)[/dim]", highlight=False, markup=not block
+    )
     if index:
         console.print("\n## Stored context variables\n", highlight=False)
         console.print(index, highlight=False, markup=False)
@@ -934,7 +1234,8 @@ def clean_cmd(
     path: Path | None = typer.Option(None, "--path"),
     yes: bool = typer.Option(False, "--yes"),
     force: bool = typer.Option(
-        False, "--force",
+        False,
+        "--force",
         help="Also remove worktrees with uncommitted changes. DESTROYS unmerged work. Use with extreme care.",
     ),
 ) -> None:
@@ -955,8 +1256,10 @@ def clean_cmd(
     worktrees_dir = root / ".loop" / "worktrees"
     engine = LoopEngine.from_root(root)
     active_statuses = {
-        FinalStatus.RUNNING, FinalStatus.PAUSED,
-        FinalStatus.APPROVAL_REQUIRED, FinalStatus.WAITING_FOR_HOST,
+        FinalStatus.RUNNING,
+        FinalStatus.PAUSED,
+        FinalStatus.APPROVAL_REQUIRED,
+        FinalStatus.WAITING_FOR_HOST,
     }
     active_run_ids = {
         run.run_id for run in engine.store.list_runs(1000) if run.status in active_statuses
@@ -982,9 +1285,13 @@ def clean_cmd(
         shutil.rmtree(evidence_dir, ignore_errors=True)
 
     if removed:
-        console.print(f"Removed {len(removed)} stale worktree(s): {', '.join(s.run_id for s in removed)}")
+        console.print(
+            f"Removed {len(removed)} stale worktree(s): {', '.join(s.run_id for s in removed)}"
+        )
     if kept:
-        console.print(f"\n[yellow]Kept {len(kept)} worktree(s) that were NOT safe to remove:[/yellow]")
+        console.print(
+            f"\n[yellow]Kept {len(kept)} worktree(s) that were NOT safe to remove:[/yellow]"
+        )
         for status in kept:
             console.print(f"  - {status.run_id}: {status.reason}")
             if status.dirty_summary:
@@ -1001,8 +1308,12 @@ def clean_cmd(
 def export_cmd(
     ctx: typer.Context,
     run_id_arg: str | None = typer.Argument(None, metavar="RUN_ID"),
-    output: Path | None = typer.Option(None, "--output", help="Write a safe, portable run package ZIP here."),
-    host: str | None = typer.Option(None, "--host", help="Legacy: --host krater for the Krater handoff package."),
+    output: Path | None = typer.Option(
+        None, "--output", help="Write a safe, portable run package ZIP here."
+    ),
+    host: str | None = typer.Option(
+        None, "--host", help="Legacy: --host krater for the Krater handoff package."
+    ),
     run_id: str | None = typer.Option(None, "--run-id"),
     path: Path | None = typer.Option(None, "--path"),
 ) -> None:
@@ -1030,7 +1341,9 @@ def export_cmd(
         )
         return
     if host != "krater":
-        err_console.print("Pass --output run.zip for a portable run export, or --host krater for the legacy handoff package")
+        err_console.print(
+            "Pass --output run.zip for a portable run export, or --host krater for the legacy handoff package"
+        )
         raise typer.Exit(2)
     run = engine.store.get_run(run_id) if run_id else (engine.store.list_runs(1) or [None])[0]
     if not run:
@@ -1046,7 +1359,9 @@ def import_cmd(
     on_conflict: str = typer.Option("reject", "--on-conflict", help="reject | rename | replace"),
     dry_run: bool = typer.Option(False, "--dry-run", help="Validate only; make no changes."),
     approve_replace: bool = typer.Option(False, "--approve-replace"),
-    host: str | None = typer.Option(None, "--host", help="Legacy: --host krater for the Krater result import."),
+    host: str | None = typer.Option(
+        None, "--host", help="Legacy: --host krater for the Krater result import."
+    ),
     result: Path | None = typer.Option(None, "--result"),
     run_id: str | None = typer.Option(None, "--run-id"),
     path: Path | None = typer.Option(None, "--path"),
@@ -1090,14 +1405,19 @@ def import_cmd(
             raise typer.Exit(2)
         return
     if host != "krater":
-        err_console.print("Pass a run package ZIP, or --host krater --result <path> for the legacy import")
+        err_console.print(
+            "Pass a run package ZIP, or --host krater --result <path> for the legacy import"
+        )
         raise typer.Exit(2)
     engine = LoopEngine.from_root(root)
     run = engine.store.get_run(run_id) if run_id else (engine.store.list_runs(1) or [None])[0]
     if not run:
         raise typer.Exit(2)
     data = import_krater_result(root, run.run_id, result)
-    _emit({"imported": True, "data_keys": list(data.keys()) if isinstance(data, dict) else []}, as_json=True)
+    _emit(
+        {"imported": True, "data_keys": list(data.keys()) if isinstance(data, dict) else []},
+        as_json=True,
+    )
 
 
 @app.command("import-inspect")
@@ -1153,19 +1473,25 @@ def design_sync(
 
     root = _root(path)
     cfg = load_config(root)
-    result = sync_catalog(root, allow_network=network and cfg.trusted_sources.allow_network or network)
+    result = sync_catalog(
+        root, allow_network=network and cfg.trusted_sources.allow_network or network
+    )
     _emit(result, as_json=True)
 
 
 @design_app.command("classify")
-def design_classify(goal: str = typer.Option(..., "--goal"), path: Path | None = typer.Option(None, "--path")) -> None:
+def design_classify(
+    goal: str = typer.Option(..., "--goal"), path: Path | None = typer.Option(None, "--path")
+) -> None:
     from uloop.design.classifier import classify_product
 
     _emit(classify_product(goal), as_json=True)
 
 
 @design_app.command("select")
-def design_select(goal: str = typer.Option(..., "--goal"), path: Path | None = typer.Option(None, "--path")) -> None:
+def design_select(
+    goal: str = typer.Option(..., "--goal"), path: Path | None = typer.Option(None, "--path")
+) -> None:
     from uloop.design.classifier import classify_product
     from uloop.design.scorer import score_references
 
@@ -1176,7 +1502,9 @@ def design_select(goal: str = typer.Option(..., "--goal"), path: Path | None = t
 
 
 @design_app.command("compile")
-def design_compile(goal: str = typer.Option(..., "--goal"), path: Path | None = typer.Option(None, "--path")) -> None:
+def design_compile(
+    goal: str = typer.Option(..., "--goal"), path: Path | None = typer.Option(None, "--path")
+) -> None:
     from uloop.design.compiler import compile_design_system
 
     _emit(compile_design_system(_root(path), goal), as_json=True)
@@ -1194,7 +1522,9 @@ def design_inspect(path: Path | None = typer.Option(None, "--path")) -> None:
     root = _root(path)
     di = root / ".design-intelligence"
     files = [p.name for p in di.glob("*")] if di.exists() else []
-    _emit({"dir": str(di), "files": files, "design_md": (root / "DESIGN.md").exists()}, as_json=True)
+    _emit(
+        {"dir": str(di), "files": files, "design_md": (root / "DESIGN.md").exists()}, as_json=True
+    )
 
 
 @patterns_app.command("list")
@@ -1258,6 +1588,105 @@ def _job_store(root: Path) -> JobStore:
     return JobStore(root / cfg.orchestration.jobs_db)
 
 
+@app.command("do")
+def do_cmd(
+    ctx: typer.Context,
+    goal: str = typer.Argument(..., help="Project idea — any text, e.g. 'attendance website' or 'e-commerce for shoes'"),
+    files: list[Path] | None = typer.Option(None, "--files", help="Files to upload (images, pdf, docx, ppt, xlsx, mp4, md — any). Repeatable or glob: --files ./mockup.png --files ./spec.pdf"),
+    file_glob: str | None = typer.Option(None, "--file-glob", help="Glob for bulk upload, e.g. './mockups/*'"),
+    host: str = typer.Option("auto", "--host", help="Host: auto|jcode|claude_code|codex|gemini|agent_zero|..."),
+    parallel: int = typer.Option(4, "--parallel", min=1, max=8, help="Max parallel makers (4 is your 4+4)"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Plan and upload only, don't execute"),
+    pages: str = typer.Option("", "--pages", help="Comma-separated pages (optional, auto-derived if empty)"),
+    features: str = typer.Option("", "--features", help="Comma-separated features"),
+    path: Path | None = typer.Option(None, "--path"),
+) -> None:
+    """Easiest way — one command like jcode: handles files, universal 4+4, and execution.
+
+    Example:
+      loop do "daily attendance website" --files ./mockup.png --files ./spec.pdf --host jcode
+      loop do "e-commerce for shoes" --file-glob "./assets/*" --parallel 4
+    """
+    import glob as globmod
+
+    root = _root(path)
+    if not (root / ".loop" / "config.yaml").exists():
+        init_cmd(ctx, path)
+    # Bulk + individual file upload — any type we verified (png/jpg/pdf/docx/ppt/xlsx/mp4/md/txt/csv)
+    ledger = ContextLedger(root)
+    uploaded: list[str] = []
+    all_paths: list[Path] = list(files or [])
+    if file_glob:
+        # glob may be relative to root or CWD
+        for pat in [file_glob]:
+            for match in globmod.glob(str(root / pat) if not Path(pat).is_absolute() else pat):
+                all_paths.append(Path(match))
+            # also try as-is (for shell-expanded globs)
+            if not all_paths:
+                for match in globmod.glob(pat):
+                    all_paths.append(Path(match))
+    for f in all_paths:
+        p = Path(f)
+        if not p.exists():
+            # try relative to root
+            p = root / f
+        if not p.is_file():
+            err_console.print(f"[yellow]skip missing file: {f}[/yellow]")
+            continue
+        try:
+            var = ledger.capture_file(p)
+            uploaded.append(f"{var.handle} [{var.kind}]")
+        except Exception as exc:
+            err_console.print(f"[yellow]skip {f}: {exc}[/yellow]")
+
+    brief = ProjectBrief(
+        goal=goal,
+        business_name=None,
+        industry=None,
+        services=[],
+        location=None,
+        reference_urls=[],
+        visual_direction=None,
+        target_audience=None,
+        required_pages=[item.strip() for item in pages.split(",") if item.strip()],
+        features=[item.strip() for item in features.split(",") if item.strip()],
+        host_preference=host,
+    )
+    # Universal 4+4 maker-checker for any idea (not attendance-only)
+    graph = LoopBrain(load_agent_registry(root)).build_maker_checker_graph(brief)
+    _job_store(root).save_graph(graph)
+    if ctx.obj["json"]:
+        payload = {"graph": graph.model_dump(mode="json"), "uploaded": uploaded, "parallel": parallel}
+        _emit(payload, as_json=True)
+        return
+    if uploaded:
+        console.print(f"[green]Uploaded {len(uploaded)} files:[/green] " + ", ".join(uploaded))
+        console.print(f"[dim]{ledger.render_index(limit=8)}[/dim]")
+    console.print(f"[bold]Graph:[/bold] {graph.graph_id}  [bold]jobs:[/bold] {len(graph.jobs)} (8 makers + 8 checkers)  [bold]host:[/bold] {host}  [bold]parallel:[/bold] {parallel}")
+    table = Table("Job", "Agent", "Kind", "Title")
+    for job in graph.jobs:
+        table.add_row(job.job_id[:12], job.assigned_agent, job.job_kind, job.title[:40])
+    console.print(table)
+    if dry_run:
+        console.print("[yellow]Dry run — not executing. Run `loop jobs run-parallel --graph <id> --max-parallel 4` to execute.[/yellow]")
+        return
+    # Execute via existing parallel dispatcher — same 4+4 overlapping lane verified offline
+    # Map --host auto -> None so dispatcher auto-detects (jcode fastest when present)
+    host_arg = None if host == "auto" else host
+    try:
+        results = JobDispatcher(root, _job_store(root)).run_graph_parallel(graph.graph_id, host=host_arg, max_parallel=parallel)
+    except Exception as exc:
+        err_console.print(f"[red]execution failed: {exc}[/red]")
+        raise typer.Exit(1)
+    if not results:
+        console.print("No jobs executed (check `loop jobs list`).")
+        return
+    run_table = Table("Job", "Status", "Run", "Reason")
+    for result in results:
+        run_table.add_row(result.job_id[:12], result.status.value, result.run_id or "-", (result.reason or "-")[:60])
+    console.print(run_table)
+    console.print(f"\n[green]Done.[/green] Graph {graph.graph_id} — `loop jobs list --graph {graph.graph_id}` for details, `loop report` for evidence.")
+
 @app.command("orchestrate")
 def orchestrate_cmd(
     ctx: typer.Context,
@@ -1272,7 +1701,9 @@ def orchestrate_cmd(
     pages: str = typer.Option("", "--pages", help="Comma-separated pages"),
     features: str = typer.Option("", "--features", help="Comma-separated features"),
     host: str = typer.Option("auto", "--host"),
-    execute: bool = typer.Option(False, "--execute", help="Immediately execute ready jobs after planning."),
+    execute: bool = typer.Option(
+        False, "--execute", help="Immediately execute ready jobs after planning."
+    ),
     max_jobs: int | None = typer.Option(None, "--max-jobs", min=1),
     path: Path | None = typer.Option(None, "--path"),
 ) -> None:
@@ -1410,7 +1841,11 @@ def jobs_ready_cmd(
         raise typer.BadParameter(f"unknown graph: {graph_id}")
     ready = DependencyScheduler().ready_jobs(graph, limit=limit)
     store.save_graph(graph)
-    _emit([job.model_dump(mode="json") for job in ready], as_json=ctx.obj["json"], quiet=ctx.obj["quiet"])
+    _emit(
+        [job.model_dump(mode="json") for job in ready],
+        as_json=ctx.obj["json"],
+        quiet=ctx.obj["quiet"],
+    )
 
 
 @jobs_app.command("run")
@@ -1441,7 +1876,9 @@ def jobs_run_cmd(
         return
     table = Table("Job", "Status", "Run", "Reason")
     for result in results:
-        table.add_row(result.job_id, result.status.value, result.run_id or "-", result.reason or "-")
+        table.add_row(
+            result.job_id, result.status.value, result.run_id or "-", result.reason or "-"
+        )
     console.print(table)
 
 
@@ -1467,7 +1904,9 @@ def jobs_sync_cmd(
         return
     table = Table("Job", "Status", "Run", "Reason")
     for result in results:
-        table.add_row(result.job_id, result.status.value, result.run_id or "-", result.reason or "-")
+        table.add_row(
+            result.job_id, result.status.value, result.run_id or "-", result.reason or "-"
+        )
     console.print(table)
 
 
@@ -1478,7 +1917,9 @@ def jobs_run_parallel_cmd(
     host: str | None = typer.Option(None, "--host"),
     max_parallel: int = typer.Option(3, "--max-parallel", min=1, help="Max concurrent jobs"),
     max_rounds: int | None = typer.Option(None, "--max-rounds", min=1),
-    base_branch: str | None = typer.Option(None, "--base-branch", help="Defaults to the repo's current branch"),
+    base_branch: str | None = typer.Option(
+        None, "--base-branch", help="Defaults to the repo's current branch"
+    ),
     path: Path | None = typer.Option(None, "--path"),
 ) -> None:
     """Execute dependency-ready, non-conflicting jobs concurrently, with
@@ -1497,7 +1938,11 @@ def jobs_run_parallel_cmd(
     if store.get_graph(graph_id) is None:
         raise typer.BadParameter(f"unknown graph: {graph_id}")
     results = JobDispatcher(root, store).run_graph_parallel(
-        graph_id, host=host, max_parallel=max_parallel, max_rounds=max_rounds, base_branch=base_branch
+        graph_id,
+        host=host,
+        max_parallel=max_parallel,
+        max_rounds=max_rounds,
+        base_branch=base_branch,
     )
     payload = [result.to_dict() for result in results]
     if ctx.obj["json"]:
@@ -1508,9 +1953,13 @@ def jobs_run_parallel_cmd(
         return
     table = Table("Job", "Status", "Run", "Merge/Reason")
     for result in results:
-        table.add_row(result.job_id, result.status.value, result.run_id or "-", result.reason or "-")
+        table.add_row(
+            result.job_id, result.status.value, result.run_id or "-", result.reason or "-"
+        )
     console.print(table)
-    failed_merges = [r for r in results if r.status.value == "failed" and "conflict" in (r.reason or "").lower()]
+    failed_merges = [
+        r for r in results if r.status.value == "failed" and "conflict" in (r.reason or "").lower()
+    ]
     if failed_merges:
         console.print(
             f"\n[red]{len(failed_merges)} job(s) failed to merge due to conflicts.[/red] "
@@ -1548,11 +1997,17 @@ def jobs_cancel_graph_cmd(
             f"[yellow]{len(running)} job(s) still running were left to finish "
             "(no hard interrupt implemented).[/yellow]"
         )
+
+
 def research_cmd(
     ctx: typer.Context,
     topic: str = typer.Argument(..., metavar="TOPIC"),
-    question: list[str] | None = typer.Option(None, "--question", help="Repeatable specific question"),
-    subject_domain: str | None = typer.Option(None, "--subject-domain", help="Client's own domain (ranked primary)"),
+    question: list[str] | None = typer.Option(
+        None, "--question", help="Repeatable specific question"
+    ),
+    subject_domain: str | None = typer.Option(
+        None, "--subject-domain", help="Client's own domain (ranked primary)"
+    ),
     path: Path | None = typer.Option(None, "--path"),
 ) -> None:
     """Run a source-grounded research pass and save a cited report."""
@@ -1596,7 +2051,9 @@ def research_cmd(
     if ctx.obj["json"]:
         _emit(report.model_dump(mode="json"), as_json=True)
         return
-    console.print(f"[bold]Report:[/bold] {report.report_id}  [bold]provider:[/bold] {report.provider_used}")
+    console.print(
+        f"[bold]Report:[/bold] {report.report_id}  [bold]provider:[/bold] {report.provider_used}"
+    )
     console.print(f"Sources found: {len(report.sources)}")
     table = Table("Type", "Score", "Title", "URL")
     for source in report.sources[:20]:
@@ -1667,8 +2124,12 @@ app.add_typer(seo_app, name="seo")
 def seo_audit_cmd(
     ctx: typer.Context,
     site: Path = typer.Argument(..., metavar="BUILD_DIR", help="Directory of built HTML"),
-    local_business: bool = typer.Option(False, "--local-business", help="Expect LocalBusiness structured data"),
-    fail_on_blocking: bool = typer.Option(False, "--fail-on-blocking", help="Exit non-zero if critical/high findings exist"),
+    local_business: bool = typer.Option(
+        False, "--local-business", help="Expect LocalBusiness structured data"
+    ),
+    fail_on_blocking: bool = typer.Option(
+        False, "--fail-on-blocking", help="Exit non-zero if critical/high findings exist"
+    ),
     path: Path | None = typer.Option(None, "--path"),
 ) -> None:
     """Audit built HTML for technical and on-page SEO defects.
@@ -1743,7 +2204,9 @@ def seo_report_cmd(
     console.print(f"Pages: {len(report.pages)}  counts: {report.counts_by_severity()}")
     table = Table("Severity", "Check", "Location", "Issue")
     for finding in report.all_findings():
-        table.add_row(finding.severity.value, finding.check, finding.location[:26], finding.message[:60])
+        table.add_row(
+            finding.severity.value, finding.check, finding.location[:26], finding.message[:60]
+        )
     console.print(table)
 
 
@@ -1836,7 +2299,9 @@ def aeo_report_cmd(
     console.print(f"counts: {report.counts_by_severity()}")
     table = Table("Severity", "Check", "Location", "Issue")
     for finding in report.all_findings():
-        table.add_row(finding.severity.value, finding.check, finding.location[:24], finding.message[:60])
+        table.add_row(
+            finding.severity.value, finding.check, finding.location[:24], finding.message[:60]
+        )
     console.print(table)
 
 
@@ -1957,11 +2422,15 @@ def security_sbom_cmd(
         _emit([c.model_dump(mode="json") for c in components], as_json=True)
         return
     if not components:
-        console.print("No dependency manifests found (requirements.txt, package.json, pyproject.toml).")
+        console.print(
+            "No dependency manifests found (requirements.txt, package.json, pyproject.toml)."
+        )
         return
     table = Table("Ecosystem", "Name", "Version", "Source")
     for component in components:
-        table.add_row(component.ecosystem, component.name, component.version or "-", component.source_file)
+        table.add_row(
+            component.ecosystem, component.name, component.version or "-", component.source_file
+        )
     console.print(table)
     console.print(
         f"\n{len(components)} declared components. "
@@ -2015,6 +2484,53 @@ def discipline_charter_cmd(ctx: typer.Context) -> None:
     console.print(render_charter())
     console.print()
     console.print(render_declaration_protocol())
+
+
+dashboard_app = typer.Typer(
+    help="Control-room bridge: check reachability and inspect wiring",
+)
+app.add_typer(dashboard_app, name="dashboard")
+
+
+@dashboard_app.command("ping")
+def dashboard_ping_cmd(
+    ctx: typer.Context,
+    url: str | None = typer.Option(
+        None, "--url", help="Control-room base URL", envvar="ULOOP_DASHBOARD_URL"
+    ),
+    token: str | None = typer.Option(
+        None, "--token", help="Bearer token", envvar="ULOOP_DASHBOARD_TOKEN"
+    ),
+) -> None:
+    """Verify the control room is reachable before betting a run on it."""
+    from uloop.control.bridge import DashboardBridge
+
+    bridge = DashboardBridge.from_env(url, token)
+    if bridge is None:
+        _emit(
+            {
+                "configured": False,
+                "hint": "pass --url or set ULOOP_DASHBOARD_URL",
+            },
+            as_json=ctx.obj["json"],
+        )
+        raise typer.Exit(2)
+    ok, detail = bridge.ping()
+    payload = {
+        "configured": True,
+        "url": bridge.base_url,
+        "authenticated": bool(bridge.token),
+        "reachable": ok,
+        "detail": detail,
+    }
+    if ctx.obj["json"]:
+        _emit(payload, as_json=True)
+    else:
+        console.print(
+            f"{'[green]reachable[/green]' if ok else '[red]unreachable[/red]'} "
+            f"{bridge.base_url} — {detail}"
+        )
+    raise typer.Exit(0 if ok else 1)
 
 
 @discipline_app.command("check")
@@ -2081,3 +2597,233 @@ def discipline_journal_cmd(
             str(len(row.get("out_of_scope") or [])),
         )
     console.print(table)
+
+
+# ---------------------------------------------------------------------------
+# Knowledge Graph plane
+#
+# `graphify` distributes its graph as one markdown skill per assistant, which
+# means only the assistants somebody wrote a file for can use it. These commands
+# plus the prompt injection in uloop.graph.render make the same graph available
+# to every host in the registry, including hosts with no skill mechanism.
+# ---------------------------------------------------------------------------
+
+
+def _load_graph_or_exit(root: Path, explicit: Path | None):
+    from uloop.graph import load_graph
+
+    graph, source = load_graph(root, explicit=explicit)
+    if graph is None:
+        err_console.print(
+            "[red]No project graph found.[/red] Build one with `loop graph build` "
+            "(uses graphify when installed, otherwise a local, dependency-free pass)."
+        )
+        raise typer.Exit(code=2)
+    return graph, source
+
+
+@graph_app.command("build")
+def graph_build(
+    ctx: typer.Context,
+    path: Path | None = typer.Option(None, "--path"),
+    local: bool = typer.Option(
+        False, "--local", help="Force the built-in extractor, skip graphify"
+    ),
+    max_files: int | None = typer.Option(
+        None, "--max-files", help="Cap files scanned (local pass)"
+    ),
+) -> None:
+    """Build (or rebuild) the project knowledge graph."""
+    from uloop.graph import build_graph
+
+    root = _root(path)
+    graph, source = build_graph(root, prefer_graphify=not local, max_files=max_files)
+    payload = {"built": True, **source.to_dict(), **graph.stats()}
+    _emit(payload, as_json=ctx.obj.get("json", False), quiet=True)
+    if not ctx.obj.get("json", False):
+        console.print(
+            f"[green]Graph built[/green] — {payload['nodes']} concepts, {payload['edges']} relations "
+            f"via [bold]{source.generator}[/bold] ({source.precision}) → {source.path}"
+        )
+
+
+@graph_app.command("status")
+def graph_status(
+    ctx: typer.Context,
+    path: Path | None = typer.Option(None, "--path"),
+    graph_path: Path | None = typer.Option(None, "--graph", help="Explicit graph.json"),
+) -> None:
+    """Report which graph the loop would use, and how precise it is."""
+    from uloop.graph import discover_graph, load_graph
+    from uloop.graph.discover import graphify_available
+
+    root = _root(path)
+    source = discover_graph(root, explicit=graph_path)
+    graph, _ = load_graph(root, explicit=graph_path)
+    payload = {
+        "available": graph is not None,
+        "graphify_installed": graphify_available(),
+        "source": source.to_dict() if source else None,
+        "stats": graph.stats() if graph else None,
+    }
+    _emit(payload, as_json=ctx.obj.get("json", False), quiet=True)
+    if ctx.obj.get("json", False):
+        return
+    if graph is None:
+        console.print("[yellow]No graph yet.[/yellow] Run `loop graph build`.")
+        return
+    stats = graph.stats()
+    console.print(
+        f"[bold]{stats['nodes']}[/bold] concepts · [bold]{stats['edges']}[/bold] relations "
+        f"({stats['extracted_edges']} EXTRACTED / {stats['inferred_edges']} INFERRED)\n"
+        f"generator [bold]{graph.generator}[/bold] — {source.precision if source else 'unknown'}"
+    )
+
+
+@graph_app.command("query")
+def graph_query(
+    ctx: typer.Context,
+    question: str = typer.Argument(..., help="Plain-language question about the project"),
+    limit: int = typer.Option(12, "--limit"),
+    path: Path | None = typer.Option(None, "--path"),
+    graph_path: Path | None = typer.Option(None, "--graph"),
+) -> None:
+    """Return a scoped subgraph for a question — cheaper than grepping."""
+    root = _root(path)
+    graph, _ = _load_graph_or_exit(root, graph_path)
+    hits = graph.query(question, limit=limit)
+    payload = {
+        "question": question,
+        "results": [{**node.to_dict(), "score": round(score, 3)} for node, score in hits],
+    }
+    _emit(payload, as_json=ctx.obj.get("json", False), quiet=True)
+    if ctx.obj.get("json", False):
+        return
+    if not hits:
+        console.print(
+            "[yellow]No matching concepts.[/yellow] The graph may be stale — try `loop graph build`."
+        )
+        return
+    table = Table(title=f"Subgraph for: {question}")
+    table.add_column("Concept")
+    table.add_column("Kind")
+    table.add_column("Where")
+    table.add_column("Degree", justify="right")
+    for node, _score in hits:
+        table.add_row(node.label, node.kind, node.location, str(graph.degree(node.id)))
+    console.print(table)
+
+
+@graph_app.command("explain")
+def graph_explain(
+    ctx: typer.Context,
+    concept: str = typer.Argument(...),
+    limit: int = typer.Option(20, "--limit"),
+    path: Path | None = typer.Option(None, "--path"),
+    graph_path: Path | None = typer.Option(None, "--graph"),
+) -> None:
+    """Show one concept and every relation it carries, with provenance."""
+    root = _root(path)
+    graph, _ = _load_graph_or_exit(root, graph_path)
+    answer = graph.explain(concept, limit=limit)
+    if answer is None:
+        err_console.print(f"[yellow]Not in the graph:[/yellow] {concept}")
+        raise typer.Exit(code=1)
+    _emit(answer, as_json=ctx.obj.get("json", False), quiet=True)
+    if ctx.obj.get("json", False):
+        return
+    node = answer["node"]
+    console.print(f"[bold]{node['label']}[/bold]  ({node['kind']}) — {node['file'] or '—'}")
+    console.print(f"degree {answer['degree']}")
+    for conn in answer["connections"]:
+        arrow = "-->" if conn["direction"] == "->" else "<--"
+        # markup=False: relation/provenance tags are square-bracketed, and rich
+        # would swallow them as style markup.
+        console.print(
+            f"  {arrow} {conn['node']} [{conn['relation']}] [{conn['confidence']}]", markup=False
+        )
+    if answer["truncated"]:
+        console.print(f"  … {answer['truncated']} more (raise --limit)")
+
+
+@graph_app.command("path")
+def graph_path_cmd(
+    ctx: typer.Context,
+    source: str = typer.Argument(...),
+    target: str = typer.Argument(...),
+    max_hops: int = typer.Option(6, "--max-hops"),
+    path: Path | None = typer.Option(None, "--path"),
+    graph_path: Path | None = typer.Option(None, "--graph"),
+) -> None:
+    """Trace how two concepts connect."""
+    root = _root(path)
+    graph, _ = _load_graph_or_exit(root, graph_path)
+    hops = graph.path(source, target, max_hops=max_hops)
+    if hops is None:
+        _emit(
+            {"connected": False, "source": source, "target": target},
+            as_json=ctx.obj.get("json", False),
+            quiet=True,
+        )
+        if not ctx.obj.get("json", False):
+            console.print(
+                f"[yellow]No path[/yellow] between {source} and {target} within {max_hops} hops."
+            )
+        raise typer.Exit(code=1)
+    _emit(
+        {"connected": True, "hops": [h.render() for h in hops]},
+        as_json=ctx.obj.get("json", False),
+        quiet=True,
+    )
+    if not ctx.obj.get("json", False):
+        console.print(f"[green]Path ({len(hops)} hops)[/green]")
+        for hop in hops:
+            console.print(f"  {hop.render()}", markup=False)
+
+
+@graph_app.command("brief")
+def graph_brief(
+    ctx: typer.Context,
+    focus: str = typer.Option("", "--focus", help="Bounded task text to scope the briefing"),
+    max_tokens: int = typer.Option(1_400, "--max-tokens"),
+    path: Path | None = typer.Option(None, "--path"),
+    graph_path: Path | None = typer.Option(None, "--graph"),
+) -> None:
+    """Print the exact graph section that gets injected into every host prompt."""
+    from uloop.graph import render_briefing
+
+    root = _root(path)
+    graph, source = _load_graph_or_exit(root, graph_path)
+    briefing = render_briefing(
+        graph,
+        focus=focus,
+        precision=source.precision if source else "unknown",
+        max_tokens=max_tokens,
+    )
+    if ctx.obj.get("json", False):
+        _emit({**briefing.to_dict(), "section": briefing.section}, as_json=True)
+        return
+    console.print(briefing.section)
+
+
+@graph_app.command("skill")
+def graph_skill(
+    ctx: typer.Context,
+    out: Path | None = typer.Option(None, "--out", help="Write the SKILL.md here"),
+) -> None:
+    """Emit the single host-neutral graph skill (replaces per-assistant skill files)."""
+    from uloop.graph import GRAPH_SKILL_NAME, render_graph_skill
+
+    body = render_graph_skill()
+    if out is not None:
+        target = out / "SKILL.md" if out.is_dir() else out
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(body, encoding="utf-8")
+        _emit(
+            {"skill": GRAPH_SKILL_NAME, "written": str(target)}, as_json=ctx.obj.get("json", False)
+        )
+        return
+    if ctx.obj.get("json", False):
+        _emit({"skill": GRAPH_SKILL_NAME, "body": body}, as_json=True)
+        return
+    console.print(body)

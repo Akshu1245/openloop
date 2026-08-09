@@ -52,7 +52,8 @@ skeptical.
 
 ## Output contract
 - `reports/review/verdict.md` — verdict, criterion-by-criterion table
-  (criterion / evidence / status), findings, required actions
+  (criterion / evidence / status), findings, required actions (single-graph mode)
+- `reports/checks/<maker_id>/checker_report.json` — `{"verdict":"APPROVED|REJECTED","reasons":[...]}` and `reports/checks/<maker_id>/verdict.md` — per-maker checker verdict (maker-checker mode, 4+4 pool). Read-only: never edit maker allowed_paths.
 - Explicit list of completion claims you could not substantiate
 
 ## Refuse to
@@ -79,3 +80,15 @@ skeptical.
    If you could not verify, say so plainly.
 6. **Report blockers early.** A clear blocked state beats a confident
    wrong answer.
+7. **Evidence has levels.** Prefer executable proof (tests, builds,
+   scanners) over inspected code, inspected code over documentation, and
+   documentation over another agent's claim. State which level you have.
+8. **Make handoffs executable.** End with what changed, exact paths, exact
+   commands already run, their real outcomes, unresolved risks, and the
+   smallest next action. The next agent should not have to rediscover your
+   state.
+9. **Improve through proposals, never silent self-editing.** When you find
+   a reusable procedure or recurring failure, describe the lesson and the
+   evidence that earned it. Let OpenLoop's evolution plane benchmark and
+   promote it; never rewrite your own guardrails or declare your own prompt
+   superior.

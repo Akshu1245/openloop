@@ -21,6 +21,159 @@ class LoopBrain:
         ]
         return [DiscoveryQuestion(key=key, question=question, reason=reason) for key, value, question, reason in checks if not value]
 
+    @staticmethod
+    def _slugify(value: str) -> str:
+        import re
+        slug = value.strip().lower().replace(" ", "_").replace("-", "_")
+        slug = re.sub(r"[^a-z0-9_]+", "_", slug).strip("_")
+        slug = re.sub(r"_+", "_", slug)
+        return slug or "feature"
+
+    def _derive_maker_specs(self, brief: ProjectBrief, count: int = 8) -> list[tuple[str, str, list[str], str]]:
+        """Derive generic maker specs from any brief.
+
+        Uses required_pages + features + services in that priority; falls back
+        to generic slices. Each spec is (title, goal_stub, allowed_paths, agent).
+        Paths are slug-disjoint so DependencyScheduler allows 4 parallel makers.
+        """
+        candidates: list[tuple[str, str]] = []  # (raw, kind)
+        for p in (brief.required_pages or []):
+            if p and p.strip():
+                candidates.append((p.strip(), "page"))
+        for f in (brief.features or []):
+            if f and f.strip():
+                candidates.append((f.strip(), "feature"))
+        for s in (brief.services or []):
+            if s and s.strip():
+                candidates.append((s.strip(), "service"))
+        # generic fallback keeps universality when brief is sparse
+        generics = [
+            ("core app & layout", "page"),
+            ("auth & roles", "feature"),
+            ("dashboard & overview", "page"),
+            ("data model & API", "feature"),
+            ("content & copy", "feature"),
+            ("search & filtering", "feature"),
+            ("notifications & alerts", "feature"),
+            ("tests & quality", "feature"),
+        ]
+        idx = 0
+        while len(candidates) < count:
+            raw, kind = generics[idx % len(generics)]
+            # avoid duping a generic that already appears
+            if not any(c[0].lower() == raw.lower() for c in candidates):
+                candidates.append((raw, kind))
+            idx += 1
+            if idx > 32:
+                break
+        # dedupe by slug, keep first occurrence, remember final slug
+        seen: set[str] = set()
+        deduped: list[tuple[str, str, str]] = []  # (raw, kind, slug)
+        for raw, kind in candidates:
+            slug = self._slugify(raw)
+            base = slug
+            suf = 2
+            while slug in seen:
+                slug = f"{base}_{suf}"
+                suf += 1
+            seen.add(slug)
+            deduped.append((raw, kind, slug))
+            if len(deduped) >= count:
+                break
+
+        specs: list[tuple[str, str, list[str], str]] = []
+        for raw, kind, slug in deduped[:count]:
+            if raw.lower() in {"tests & quality", "tests"} or "test" in slug:
+                title = raw if "test" in raw.lower() else f"{raw} — tests & quality"
+                agent = "testing_agent"
+                paths = [f"tests/{slug}", f"e2e/{slug}", "reports"]
+                goal = f"Add functional checks for '{raw}' ({brief.goal[:120]}); ensure build/tests pass and fix failing checks."
+            elif kind == "page":
+                title = raw
+                agent = "frontend_engineer" if slug not in {"dashboard_overview", "dashboard"} else "ui_designer"
+                paths = [f"src/pages/{slug}", f"src/app/{slug}", f"app/{slug}", f"src/features/{slug}"]
+                goal = f"Implement page/feature '{raw}' for '{brief.goal[:120]}' — scoped to this slice only. Keep within allowed_paths."
+            else:
+                title = raw
+                # data/api-like specs go to architect
+                agent = "software_architect" if any(k in slug for k in ["api", "data_model", "model"]) else "frontend_engineer"
+                paths = [f"src/features/{slug}", f"src/app/{slug}", f"app/{slug}", f"src/pages/{slug}"]
+                goal = f"Implement feature '{raw}' for '{brief.goal[:120]}' — scoped to this slice only. Keep within allowed_paths."
+            specs.append((title, goal, paths, agent))
+        return specs
+
+    def build_maker_checker_graph(
+        self, brief: ProjectBrief, *, num_makers: int = 8, checker_pool: int = 4
+    ) -> TaskGraph:
+        """Universal 8-task maker + 4 reusable checker pool.
+
+        Works for any project idea: makers are derived from the brief's
+        required_pages/features/services (slug-disjoint paths so 4 run in
+        parallel), checkers are 1:1 reviewers overlapping the next batch.
+        A maker only merges after its checker reports APPROVED; REJECTED
+        re-queues the maker with checker notes. Attendance is just one
+        example brief — the graph is domain-agnostic.
+        Uses Strategy.MAKER_CRITIC so callers can opt in without breaking
+        the existing 12-job NATIVE path.
+        """
+        graph = TaskGraph(goal=brief.goal, brief=brief, questions=self.discovery_questions(brief))
+        if graph.questions:
+            graph.questions = []
+
+        jobs: list[JobRecord] = []
+
+        def add(
+            title: str,
+            goal: str,
+            agent: str,
+            paths: list[str],
+            deps: list[str] | None = None,
+            checks: list[str] | None = None,
+            priority: int = 50,
+            risk: str = "low",
+            job_kind: str = "maker",
+            checker_for: str | None = None,
+        ) -> JobRecord:
+            self.registry.get(agent)
+            job = JobRecord(
+                graph_id=graph.graph_id,
+                title=title,
+                goal=goal,
+                assigned_agent=agent,
+                allowed_paths=paths,
+                dependencies=deps or [],
+                required_checks=checks or [],
+                priority=priority,
+                risk=risk,
+                job_kind=job_kind,
+                checker_for=checker_for,
+            )
+            jobs.append(job)
+            return job
+
+        specs = self._derive_maker_specs(brief, count=num_makers)
+        makers: list[JobRecord] = []
+        for idx, (title, goal, paths, agent) in enumerate(specs):
+            # first 4 independent, next 4 depend on early makers so they
+            # become ready while checkers for batch 1 run
+            deps: list[str] | None = None
+            if idx >= 4:
+                deps = [makers[0].job_id, makers[1].job_id] if len(makers) >= 2 else None
+                if idx == 7 and len(makers) >= 5:
+                    deps = [makers[1].job_id, makers[4].job_id]
+            m = add(title, goal, agent, paths, deps=deps, priority=100 - idx * 5)
+            makers.append(m)
+
+        # --- Checker pool: 1:1 reviewers, each bound to its maker ---
+        for maker in makers[:4]:
+            add(f"Check: {maker.title}", f"Independently review '{maker.title}' — verify acceptance, evidence, and quality; emit APPROVED or REJECTED with reasons in checker_report.json.", "reviewer_agent", ["reports/checks", f"reports/checks/{maker.job_id}"], deps=[maker.job_id], checks=["acceptance", "evidence"], priority=50, job_kind="checker", checker_for=maker.job_id)
+        for maker in makers[4:]:
+            add(f"Check: {maker.title}", f"Independently review '{maker.title}' — verify acceptance, evidence, and quality; emit APPROVED or REJECTED with reasons in checker_report.json.", "reviewer_agent", ["reports/checks", f"reports/checks/{maker.job_id}"], deps=[maker.job_id], checks=["acceptance", "evidence"], priority=45, job_kind="checker", checker_for=maker.job_id)
+
+        graph.jobs = jobs
+        graph.status = "planned"
+        return graph
+
     def build_graph(self, brief: ProjectBrief) -> TaskGraph:
         graph = TaskGraph(goal=brief.goal, brief=brief, questions=self.discovery_questions(brief))
         if graph.questions:

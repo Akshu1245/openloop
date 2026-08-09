@@ -1,4 +1,4 @@
-# Universal Loop — default configuration
+# OpenLoop — default configuration
 # Host-native mode: NO external model API keys required.
 
 intelligence:
@@ -28,6 +28,10 @@ host:
     - goose
     - aider
     - openhands
+    - agent_zero
+    - hermes
+    - openclaw
+    - voltagent
     - subprocess
     - prompt_file
   timeout_seconds: 1800

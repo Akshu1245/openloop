@@ -69,6 +69,17 @@ def compile_job_goal(job: JobRecord, agent: AgentDefinition, brief: ProjectBrief
     lines.append("- Do not invent client facts that were not supplied in the brief.")
     lines.append("- Do not claim completion without the required evidence below.")
 
+    # Checker-specific handoff: reviewers are read-only and must emit a
+    # structured verdict. Borrowed from athena-loops orchestrator→worker→reviewer
+    # harness: checker never edits maker paths, only writes reports/checks/.
+    if job.job_kind == "checker" and job.checker_for:
+        lines.append("")
+        lines.append("## Checker handoff (read-only reviewer, athena-loops pattern)")
+        lines.append(f"- You are reviewing maker job `{job.checker_for}` — do NOT edit its allowed_paths.")
+        lines.append("- Read-only: only write to `reports/checks/<maker_id>/checker_report.json` and `reports/checks/<maker_id>/verdict.md`.")
+        lines.append("- Verdict must be exactly `APPROVED` or `REJECTED` with reasons; REJECTED blocks merge and re-queues maker via brain.")
+        lines.append("- Evidence: cite files, test output, or acceptance criteria — never approve on assertion alone.")
+
     return "\n".join(lines)
 
 

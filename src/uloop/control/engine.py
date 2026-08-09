@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,7 @@ from uloop.control.acceptance import (
     sync_acceptance_strings,
 )
 from uloop.control.approvals import apply_decision, needs_approval, request_approval
+from uloop.control.bridge import Command, DashboardBridge
 from uloop.control.budget import BudgetGuard
 from uloop.control.progress import no_progress_streak, score_progress
 from uloop.control.prompt_compiler import write_execution_prompt, write_repair_prompt
@@ -50,7 +52,12 @@ from uloop.models import (
     new_id,
 )
 from uloop.security.redaction import redact_json
-from uloop.skills.loader import compose_skills_block, load_skills, project_skill_for_host
+from uloop.skills.loader import (
+    compose_skills_block,
+    load_skills,
+    project_skill_for_host,
+    select_skills,
+)
 from uloop.verify.git_evidence import collect_diff, collect_unified_diff
 from uloop.verify.implementation import classify_changed_files, collect_implementation_evidence
 from uloop.verify.runners import run_verification
@@ -71,6 +78,8 @@ class LoopEngine:
         self._last_verification = None
         self._awaiting_host = False
         self._wait_for_host = True
+        # Control-room bridge: None unless an operator points a run at one.
+        self.bridge: DashboardBridge | None = DashboardBridge.from_env()
 
     @classmethod
     def from_root(cls, project_root: Path | None = None) -> LoopEngine:
@@ -114,8 +123,13 @@ class LoopEngine:
         autonomy: AutonomyLevel | None = None,
         wait_for_host: bool = True,
         max_steps: int | None = None,
+        allowed_files: list[str] | None = None,
+        dashboard: str | None = None,
+        dashboard_token: str | None = None,
     ) -> RunRecord:
         self._enforce_host_native()
+        if dashboard or dashboard_token:
+            self.bridge = DashboardBridge.from_env(dashboard, dashboard_token) or self.bridge
         run = RunRecord(
             run_id=new_id("run"),
             goal=goal.strip(),
@@ -129,6 +143,9 @@ class LoopEngine:
                 "pattern": pattern or self.cfg.pattern,
                 "autonomy": (autonomy or self.cfg.autonomy.level).value,
                 "exact_model_detection": False,
+                # Declared write scope; enforced post-run by the surgical gate
+                # and injected into the prompt so the host sees it up front.
+                "allowed_files": list(allowed_files or []),
             },
         )
         if (
@@ -153,6 +170,7 @@ class LoopEngine:
 
         self.store.save_run(run)
         append_runs_jsonl(self.cfg.project_root, {"event": "start", "run_id": run.run_id, "goal": goal})
+        self._bridge_run_start(run)
         return self.run_until_pause(run.run_id, wait_for_host=wait_for_host, max_steps=max_steps)
 
     def run_until_pause(
@@ -174,7 +192,17 @@ class LoopEngine:
         while run.status == FinalStatus.RUNNING and run.phase != Phase.COMPLETE:
             if max_steps is not None and steps >= max_steps:
                 break
+            # Operator directives are honoured at phase boundaries: a stop
+            # cannot interrupt a host mid tool-call, so this is the earliest
+            # truthful point to act on one.
+            stopped = self._bridge_apply_commands(run, self._bridge_poll(run))
+            if stopped is not None:
+                run = stopped
+                break
+            entered = run.phase
+            self._bridge_emit(run, "phase.start", phase=entered.value)
             run = asyncio.run(self._step(run, wait_for_host=wait_for_host))
+            self._bridge_phase_end(run, entered)
             steps += 1
             if run.status in (
                 FinalStatus.APPROVAL_REQUIRED,
@@ -199,7 +227,202 @@ class LoopEngine:
                 self.store.checkpoint(run)
                 break
         write_state_md(self.cfg.project_root, run, self.store.list_runs())
+        self._bridge_run_end(run)
         return run
+
+    # ------------------------------------------------------------------
+    # Control-room bridge (all calls are no-ops when no dashboard is set)
+    # ------------------------------------------------------------------
+
+    def _bridge_emit(self, run: RunRecord, type: str, **fields: Any) -> list[Command]:
+        if not self.bridge:
+            return []
+        return self.bridge.emit(run.run_id, type, **fields)
+
+    def _bridge_poll(self, run: RunRecord) -> list[Command]:
+        if not self.bridge:
+            return []
+        return self.bridge.poll(run.run_id)
+
+    def _bridge_run_start(self, run: RunRecord) -> None:
+        if not self.bridge:
+            return
+        self._bridge_emit(
+            run,
+            "run.start",
+            host=run.host_id,
+            goal=run.goal,
+            autonomy=str(run.metadata.get("autonomy") or ""),
+            worktree=run.worktree,
+            phases=[p.value for p in Phase if p != Phase.PAUSED],
+        )
+        self._bridge_budget(run)
+
+    def _bridge_phase_end(self, run: RunRecord, entered: Phase) -> None:
+        if not self.bridge:
+            return
+        failed = run.status in (
+            FinalStatus.BLOCKED_BY_VERIFICATION,
+            FinalStatus.BLOCKED_BY_HOST_CAPABILITY,
+            FinalStatus.BLOCKED_BY_MISSING_DEPENDENCY,
+            FinalStatus.BUDGET_EXCEEDED,
+            FinalStatus.NO_PROGRESS,
+            FinalStatus.FAILED_SAFELY,
+        )
+        # A phase that did not move the run on is still in flight (waiting on a
+        # host or an approval); reporting it "passed" would be a lie.
+        in_flight = run.phase == entered and run.status in (
+            FinalStatus.WAITING_FOR_HOST,
+            FinalStatus.APPROVAL_REQUIRED,
+        )
+        if in_flight:
+            self._bridge_emit(
+                run,
+                "log",
+                level="warn",
+                phase=entered.value,
+                message=str(run.metadata.get("wait_reason") or run.status.value),
+            )
+        else:
+            self._bridge_emit(
+                run,
+                "phase.end",
+                phase=entered.value,
+                status="failed" if failed else "passed",
+                detail=run.error if failed else None,
+            )
+        self._bridge_budget(run)
+        self._bridge_gates(run)
+        if run.status == FinalStatus.APPROVAL_REQUIRED and run.pending_approval:
+            self._bridge_emit(
+                run,
+                "approval.request",
+                approval_id=f"{run.run_id}:{run.pending_approval.gate}",
+                title=run.pending_approval.gate,
+                detail=run.pending_approval.reason,
+            )
+
+    def _bridge_budget(self, run: RunRecord) -> None:
+        if not self.bridge:
+            return
+        budget: dict[str, float] = {
+            "iterations": float(run.iteration),
+            "maxIterations": float(run.max_iterations or self.cfg.budget.max_iterations),
+            "repairs": float(run.metadata.get("repair_count") or 0),
+            "maxRepairs": float(self.cfg.budget.max_iterations),
+            "wallSeconds": max(
+                0.0, (datetime.now(UTC) - self.budget.started_at).total_seconds()
+            ),
+            "maxWallSeconds": float(self.cfg.budget.max_duration_minutes * 60),
+            "maxPromptTokens": float(self.cfg.budget.max_prompt_tokens),
+        }
+        tokens = self._prompt_tokens(run)
+        if tokens is not None:
+            budget["promptTokens"] = float(tokens)
+        if self.cfg.budget.max_usd_per_run:
+            budget["maxCostUsd"] = float(self.cfg.budget.max_usd_per_run)
+        if self.budget.cost_usd is not None:
+            budget["costUsd"] = float(self.budget.cost_usd)
+        self._bridge_emit(run, "budget", budget=budget)
+
+    def _prompt_tokens(self, run: RunRecord) -> int | None:
+        """Last compiled prompt size, from the prompt-budget evidence file."""
+        path = (
+            self.cfg.resolve(self.cfg.paths.evidence) / run.run_id / "prompt_budget.json"
+        )
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        value = data.get("tokens_after", data.get("tokens_before"))
+        return int(value) if isinstance(value, (int, float)) else None
+
+    def _bridge_gates(self, run: RunRecord) -> None:
+        """Mirror verification + discipline gate outcomes into the control room."""
+        if not self.bridge:
+            return
+        verification = self._last_verification
+        if verification is not None:
+            failures = {f.split(":", 1)[0] for f in verification.failures}
+            for name, result in (verification.checks or {}).items():
+                detail: str | None = None
+                if isinstance(result, dict):
+                    if result.get("skipped"):
+                        status = "skipped"
+                    else:
+                        status = "passed" if result.get("ok", True) else "failed"
+                    detail = str(result.get("detail") or result.get("summary") or "")[:2000] or None
+                elif isinstance(result, bool):
+                    status = "passed" if result else "failed"
+                else:
+                    status = "failed" if name in failures else "passed"
+                    detail = str(result)[:2000] or None
+                self._bridge_emit(run, "gate", gate=str(name), status=status, detail=detail)
+        discipline = run.metadata.get("discipline")
+        if isinstance(discipline, dict):
+            for gate in discipline.get("gates") or []:
+                if not isinstance(gate, dict):
+                    continue
+                status = str(gate.get("status") or "pending")
+                self._bridge_emit(
+                    run,
+                    "gate",
+                    gate=f"discipline:{gate.get('name', 'gate')}",
+                    status=status if status in ("passed", "failed", "skipped") else "pending",
+                    detail=str(gate.get("detail") or "")[:2000] or None,
+                )
+
+    def _bridge_apply_commands(
+        self, run: RunRecord, commands: list[Command]
+    ) -> RunRecord | None:
+        """Honour operator directives. Returns the run when the loop must stop."""
+        if not commands:
+            return None
+        for command in commands:
+            if command.kind == "stop":
+                reason = command.detail or "operator stop from control room"
+                append_runs_jsonl(
+                    self.cfg.project_root,
+                    {"event": "operator_stop", "run_id": run.run_id, "reason": reason},
+                )
+                run = terminate(self.store, run, FinalStatus.CANCELLED, warning=f"operator_stop:{reason}")
+                self._bridge_emit(run, "log", level="warn", message=f"stopped by operator: {reason}")
+                return run
+            if command.kind == "pause":
+                run = terminate(self.store, run, FinalStatus.PAUSED, warning="operator_pause")
+                self._bridge_emit(run, "log", level="warn", message="paused by operator")
+                return run
+            if command.kind == "resume":
+                # Resume is meaningful only to a paused run; a running loop is
+                # already doing the thing, so acknowledge and carry on.
+                self._bridge_emit(run, "log", level="info", message="resume acknowledged")
+        return None
+
+    def _bridge_run_end(self, run: RunRecord) -> None:
+        if not self.bridge:
+            return
+        if run.status in (
+            FinalStatus.RUNNING,
+            FinalStatus.PAUSED,
+            FinalStatus.WAITING_FOR_HOST,
+            FinalStatus.APPROVAL_REQUIRED,
+        ):
+            # Not an ending: the loop yielded control and will be resumed.
+            self._bridge_emit(run, "heartbeat", status=run.status.value)
+            return
+        if run.status in (FinalStatus.COMPLETED, FinalStatus.COMPLETED_WITH_WARNINGS):
+            status = "passed"
+        elif run.status == FinalStatus.CANCELLED:
+            status = "stopped"
+        else:
+            status = "failed"
+        self._bridge_emit(
+            run,
+            "run.end",
+            status=status,
+            detail=run.error or (run.warnings[-1] if run.warnings else None),
+            evidence=run.final_report_path,
+        )
 
     async def _step(self, run: RunRecord, *, wait_for_host: bool = True) -> RunRecord:
         phase = run.phase
@@ -393,13 +616,16 @@ class LoopEngine:
         skills = load_skills(project_skills) + (load_skills(defaults) if defaults.exists() else [])
         # de-dupe by name preferring project
         seen: set[str] = set()
-        selected = []
+        available = []
         for s in skills:
             if s.name in seen:
                 continue
             seen.add(s.name)
-            selected.append(s)
+            available.append(s)
+        selected = select_skills(available, run.goal, limit=MAX_PROJECTED_SKILLS)
         run.metadata["skills"] = [s.name for s in selected[:8]]
+        run.metadata["skills_available"] = len(available)
+        run.metadata["skill_selection"] = "on_demand_lexical_v1"
         run.metadata["skills_block"] = compose_skills_block(selected, limit=5)[:8000]
         if self._adapter:
             for s in selected[:5]:
@@ -441,6 +667,36 @@ class LoopEngine:
             run.metadata["context_variables"] = [v.name for v in ledger.list()]
         except Exception as exc:  # noqa: BLE001
             run.warnings.append(f"context_phase_soft_fail:{exc}")
+        self._select_graph(run)
+
+    def _select_graph(self, run: RunRecord) -> None:
+        """Attach the knowledge-graph briefing to the run, for any host.
+
+        Soft-fail by construction: the graph is orientation, not correctness, so
+        a missing, stale or malformed graph degrades the prompt rather than the
+        run. The briefing is token-capped here and again by the prompt budget.
+        """
+        try:
+            from uloop.graph import load_graph, render_briefing
+
+            graph, source = load_graph(self.cfg.project_root)
+            if graph is None or graph.is_empty:
+                run.metadata["graph"] = {"available": False}
+                return
+            briefing = render_briefing(
+                graph,
+                focus=run.goal,
+                allowed_files=list(run.metadata.get("touched_files") or []),
+                precision=source.precision if source else "unknown",
+            )
+            if not briefing.section:
+                run.metadata["graph"] = {"available": False}
+                return
+            run.metadata["graph_block"] = briefing.section
+            run.metadata["graph_source"] = source.generator if source else "unknown"
+            run.metadata["graph"] = {"available": True, **briefing.to_dict()}
+        except Exception as exc:  # noqa: BLE001
+            run.warnings.append(f"graph_phase_soft_fail:{exc}")
 
     def _phase_design(self, run: RunRecord) -> RunRecord:
         if not self.cfg.design.enabled:
@@ -503,6 +759,8 @@ class LoopEngine:
             context_block=run.metadata.get("context_block") or None,
             context_variables=list(run.metadata.get("context_variables") or []),
             context_index=run.metadata.get("context_index") or None,
+            graph_block=run.metadata.get("graph_block") or None,
+            graph_source=run.metadata.get("graph_source") or None,
             host_home_env=dict(run.metadata.get("host_home_env") or {}),
             design_rules=["Follow DESIGN.md / .design-intelligence if present"],
             worktree_path=run.worktree,
@@ -1001,11 +1259,23 @@ class LoopEngine:
 
             verified = bool(self._last_verification and self._last_verification.ok)
             edits = propose_edits(self.cfg.project_root, run=run, verified=verified)
-            if not edits:
-                return
-            run.metadata["context_proposals"] = [e.to_dict() for e in edits]
-            if run.metadata.get("autonomy") == AutonomyLevel.L3.value:
-                run.metadata["context_applied"] = apply_edits(self.cfg.project_root, edits)
+            if edits:
+                run.metadata["context_proposals"] = [e.to_dict() for e in edits]
+                if run.metadata.get("autonomy") == AutonomyLevel.L3.value:
+                    run.metadata["context_applied"] = apply_edits(self.cfg.project_root, edits)
+            # The broader evolution plane always stages candidates for review;
+            # it never auto-promotes them, even at L3.  This turns every
+            # verified run into optional future improvement without allowing a
+            # successful agent to rewrite its own guardrails.
+            try:
+                from uloop.evolution import EvolutionEngine
+
+                candidates = EvolutionEngine(self.cfg.project_root).propose_from_run(
+                    run, verified=verified
+                )
+                run.metadata["evolution_candidates"] = [c.candidate_id for c in candidates]
+            except Exception as evo_exc:  # noqa: BLE001
+                run.warnings.append(f"evolution_stage_soft_fail:{evo_exc}")
             self.store.save_run(run)
         except Exception as exc:  # noqa: BLE001
             run.warnings.append(f"context_learn_soft_fail:{exc}")
