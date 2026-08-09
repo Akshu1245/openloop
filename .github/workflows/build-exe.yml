@@ -33,7 +33,7 @@ jobs:
         run: pip install -e ".[dev]" pyinstaller
 
       - name: Build loop binary
-        run: pyinstaller loop.spec --onefile --clean --noconfirm
+        run: pyinstaller loop.spec --clean --noconfirm
 
       - name: Smoke — loop --help / --version / doctor
         run: |
