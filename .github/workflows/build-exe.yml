@@ -50,7 +50,7 @@ jobs:
           PYTHONPATH=src python -c "import tempfile; from pathlib import Path; from uloop.context.variables import ContextLedger; td=tempfile.mkdtemp(); root=Path(td); l=ContextLedger(root); p=root/'a.png'; p.write_bytes(bytes.fromhex('89504e470d0a1a0a')+b'0'*100); v=l.capture_file(p); assert v.kind=='image', v.kind; q=root/'doc.pdf'; q.write_bytes(b'%PDF-1.4 fake'); v2=l.capture_file(q); assert v2.kind=='pdf', v2.kind; r=root/'a.docx'; r.write_bytes(b'PK fake'); v3=l.capture_file(r); assert v3.kind=='office', v3.kind; print('PASS file kinds image/pdf/office')"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: loop-${{ matrix.os }}-py${{ matrix.python-version }}
           path: dist/${{ matrix.exe }}
