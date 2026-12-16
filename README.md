@@ -1,5 +1,7 @@
 # OpenLoop
 
+> **Archived on 2026-12-16.** OpenLoop now lives in [Akshu1245/harness](https://github.com/Akshu1245/harness) as the `uloop` package (`src/uloop`, same `loop` CLI). New work and issues go there.
+
 **The open control + verification + evolution plane for coding agents.** Plug Claude Code, Codex, Gemini, OpenCode, Agent Zero, Hermes, OpenClaw, VoltAgent workflows and other runtimes into one evidence-driven loop without requiring a second model API bill.
 
 No external model API keys are required in the default `host_native` mode. The loop inherits the host’s authentication, model, and tools. Unsupported automation falls back honestly to prompt-file mode.
